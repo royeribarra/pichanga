@@ -1,0 +1,143 @@
+@import "tailwindcss";
+
+/*
+ * Sistema de diseño "mixto"
+ * - Público (inicio, eventos, perfil): cálido y amigable. Papel crema, esquinas muy redondeadas, botones tipo pastilla.
+ * - Cancha (mesa de control y panel del host): tablero oscuro de alto contraste, legible a distancia.
+ *   Se activa con la clase .court (ver components/ThemeShell.tsx), que reasigna la paleta neutra.
+ */
+@theme {
+  --font-sans: 'Nunito Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-display: 'Barlow Condensed', 'Arial Narrow', ui-sans-serif, sans-serif;
+
+  /* Naranja de marca. Texto/enlaces: 700 (contraste >= 4.5:1 sobre papel). Rellenos: 500 con texto oscuro. */
+  --color-brand-50: #fff4e8;
+  --color-brand-100: #ffe6cc;
+  --color-brand-200: #ffcc99;
+  --color-brand-300: #ffb066;
+  --color-brand-400: #ff9433;
+  --color-brand-500: #f97316;
+  --color-brand-600: #ea580c;
+  --color-brand-700: #c2410c;
+  --color-brand-800: #9a3412;
+  --color-brand-900: #7c2d12;
+  --color-brand-edge: #b43a0b; /* relieve inferior de botones; no cambia en modo cancha */
+
+  --color-paper: #fff8ef; /* fondo de página */
+  --color-ink: #1c1917; /* texto sobre rellenos de marca */
+  --color-snow: #ffffff; /* blanco fijo para texto sobre rellenos oscuros o rojos; NO cambia en modo cancha (a diferencia de white) */
+  --color-court: #0d1726; /* azul noche */
+}
+
+/* Cancha: reasigna los neutros a una escala azul noche. Todo lo que usa stone-*, white o brand-* se adapta solo. */
+.court {
+  --color-paper: #0d1726;
+  --color-white: #15253d;
+  --color-stone-50: #0d1726;
+  --color-stone-100: #1c2f4c;
+  --color-stone-200: #2b4468;
+  --color-stone-300: #3f5b85;
+  --color-stone-400: #8196b3;
+  --color-stone-500: #a3b4cc;
+  --color-stone-600: #c0cee2;
+  --color-stone-700: #d6e0ee;
+  --color-stone-800: #e6edf6;
+  --color-stone-900: #fbf3e8;
+  /* En fondo oscuro el texto de marca pasa a tonos claros */
+  --color-brand-700: #ffa04d;
+  --color-brand-600: #ffa04d;
+  --color-brand-50: #2a2133;
+  --color-brand-200: #5a3b2a;
+  color-scheme: dark;
+}
+
+@layer base {
+  body {
+    @apply bg-paper text-stone-900 antialiased;
+  }
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display);
+    letter-spacing: 0.015em;
+  }
+  /* La fuente condensada se ve más chica a igual tamaño: se compensa aquí; las utilidades de cada página siguen mandando. */
+  h2 {
+    font-size: 1.4rem;
+    line-height: 1.2;
+  }
+  h3 {
+    font-size: 1.2rem;
+    line-height: 1.25;
+  }
+  h1 {
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-brand-600);
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  .btn-primary,
+  .btn-ghost,
+  .btn-danger {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-full px-5 py-2 text-sm font-bold transition duration-150 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  /* Relleno naranja con texto oscuro (contraste ~8:1) y relieve inferior tipo botón físico. */
+  .btn-primary {
+    background: var(--color-brand-500);
+    color: var(--color-ink);
+    box-shadow: 0 3px 0 var(--color-brand-edge);
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--color-brand-400);
+  }
+  .btn-primary:active:not(:disabled) {
+    transform: translateY(2px);
+    box-shadow: 0 1px 0 var(--color-brand-edge);
+  }
+  .btn-ghost {
+    @apply border-2 border-stone-300 bg-white hover:bg-stone-100;
+  }
+  /* Texto siempre blanco (snow), también en modo cancha donde --color-white es azul noche.
+     Rojo 700 (más profundo que 600): vibra menos sobre azul y sube el contraste con el blanco (~6.5:1). */
+  .btn-danger {
+    @apply bg-red-700 text-snow hover:bg-red-800;
+    box-shadow: 0 3px 0 #7f1d1d;
+  }
+  .btn-danger:active:not(:disabled) {
+    transform: translateY(2px);
+    box-shadow: 0 1px 0 #7f1d1d;
+  }
+
+  .card {
+    @apply rounded-2xl border border-stone-200 bg-white p-5;
+    box-shadow: 0 1px 2px rgb(120 53 15 / 0.06), 0 6px 16px -8px rgb(120 53 15 / 0.12);
+  }
+  .court .card {
+    box-shadow: 0 6px 18px -10px rgb(0 0 0 / 0.6);
+  }
+
+  .input {
+    @apply w-full rounded-xl border-2 border-stone-300 bg-white px-3.5 py-2 text-sm;
+  }
+  .input:focus-visible {
+    border-color: var(--color-brand-500);
+  }
+  .label {
+    @apply mb-1 block text-sm font-bold text-stone-700;
+  }
+
+  /* Marcador */
+  .scoreboard-digit {
+    font-family: var(--font-display);
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    color: var(--color-brand-400);
+    text-shadow: 0 0 24px rgb(255 148 51 / 0.35);
+  }
+}

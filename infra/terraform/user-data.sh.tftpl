@@ -1,0 +1,51 @@
+#!/bin/bash
+set -euxo pipefail
+
+dnf install -y docker rsync
+systemctl enable --now docker
+usermod -aG docker ec2-user
+
+# Docker Compose v2 como plugin del CLI
+ARCH=$(uname -m)
+mkdir -p /usr/local/lib/docker/cli-plugins
+curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$${ARCH}" \
+  -o /usr/local/lib/docker/cli-plugins/docker-compose
+chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+
+# Caddy en el host (no es un contenedor: se mantienen exactamente 2 contenedores, api + db).
+# Termina TLS con Let's Encrypt y hace proxy a 127.0.0.1:3001 (incluye WebSockets).
+case "$ARCH" in
+  x86_64) CADDY_ARCH=amd64 ;;
+  aarch64) CADDY_ARCH=arm64 ;;
+esac
+curl -fsSL "https://caddyserver.com/api/download?os=linux&arch=$${CADDY_ARCH}" -o /usr/local/bin/caddy
+chmod +x /usr/local/bin/caddy
+groupadd --system caddy || true
+useradd --system --gid caddy --create-home --home-dir /var/lib/caddy --shell /usr/sbin/nologin caddy || true
+mkdir -p /etc/caddy
+cat > /etc/caddy/Caddyfile <<'EOF'
+${api_domain} {
+  encode gzip
+  reverse_proxy 127.0.0.1:3001
+}
+EOF
+cat > /etc/systemd/system/caddy.service <<'EOF'
+[Unit]
+Description=Caddy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=caddy
+Group=caddy
+ExecStart=/usr/local/bin/caddy run --environ --config /etc/caddy/Caddyfile
+ExecReload=/usr/local/bin/caddy reload --config /etc/caddy/Caddyfile
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+Restart=on-failure
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now caddy

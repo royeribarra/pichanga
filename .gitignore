@@ -1,0 +1,12 @@
+node_modules
+dist
+.next
+.env
+.env.local
+uploads
+*.tsbuildinfo
+.terraform
+*.tfstate*
+*.tfvars
+!*.tfvars.example
+.DS_Store

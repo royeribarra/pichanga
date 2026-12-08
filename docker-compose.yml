@@ -1,0 +1,44 @@
+# Producción en EC2: 2 contenedores (api + db). El frontend va en Amplify.
+# Uso: cp .env.example .env && docker compose up -d --build
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-pichanga}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD requerido}
+      POSTGRES_DB: ${DB_NAME:-pichanga}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # Sin puertos publicados: solo accesible desde la red interna de compose.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: ./apps/api
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PORT: 3001
+      DB_HOST: db
+      DB_USER: ${DB_USER:-pichanga}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME:-pichanga}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET requerido}
+      CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS requerido}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?ADMIN_EMAIL requerido}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    volumes:
+      - uploads:/data/uploads
+    # Solo loopback: el proxy TLS (Caddy en el host) expone el API al exterior.
+    ports:
+      - "127.0.0.1:${API_HOST_PORT:-3001}:3001"
+
+volumes:
+  pgdata:
+  uploads:
