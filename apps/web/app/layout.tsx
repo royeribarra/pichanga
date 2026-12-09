@@ -11,11 +11,14 @@ import { AuthProvider } from '@/lib/auth';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'Pichanga · Básquetbol callejero',
-  description: 'Organiza pichangas: cupos, pagos, equipos balanceados y mesa de control en vivo.',
+  title: 'Pichanga · Deporte amateur en Lima',
+  applicationName: 'Pichanga',
+  appleWebApp: { capable: true, title: 'Pichanga', statusBarStyle: 'default' },
+  icons: { apple: '/apple-touch-icon.png' },
+  description: 'Encuentra y organiza pichangas de básquet, fútbol y más: cupos, listas de participantes, equipos balanceados y marcador en vivo.',
 };
 
-export const viewport: Viewport = { width: 'device-width', initialScale: 1 };
+export const viewport: Viewport = { width: 'device-width', initialScale: 1, themeColor: '#f97316' };
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (

@@ -121,7 +121,9 @@ export class StatsService {
     const tally = new Map<string, number>();
     votes.forEach((v) => tally.set(v.candidateId, (tally.get(v.candidateId) ?? 0) + 1));
     return {
-      players: players.map((p) => ({ userId: p.userId, alias: p.user.alias, mvpVotes: tally.get(p.userId) ?? 0 })),
+      players: players.flatMap((p) =>
+        p.user && p.userId ? [{ userId: p.userId, alias: p.user.alias, mvpVotes: tally.get(p.userId) ?? 0 }] : [],
+      ),
       myMvpVote: mine?.candidateId ?? null,
       myFeedback: Object.fromEntries(myFeedback.map((f) => [f.targetId, f.verdict])),
     };

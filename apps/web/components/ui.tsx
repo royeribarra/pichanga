@@ -35,3 +35,23 @@ export function Badge({ children, tone = 'stone' }: { children: ReactNode; tone?
 
 export const fmtDate = (iso: string) =>
   new Date(iso).toLocaleString('es-PE', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+const fmtTime = (d: Date) => d.toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' });
+/** "mié, 11 nov., 07:00 p. m. – 09:00 p. m.": el horario indica cuándo empieza y cuándo termina. */
+export const fmtRange = (iso: string, durationMin: number) => `${fmtDate(iso)} – ${fmtTime(new Date(new Date(iso).getTime() + durationMin * 60_000))}`;
+type Status = 'ABIERTO' | 'EN_CURSO' | 'FINALIZADO' | 'CANCELADO';
+/**
+ * Estado que se muestra. Una pichanga cuyo horario ya pasó pero nadie cerró (sigue ABIERTO, o EN_CURSO hace más de
+ * 12 h) se muestra como TERMINÓ: el horario manda. El estado real no cambia.
+ */
+export function displayStatus(e: { status: Status; startsAt: string; durationMin: number }): { label: string; tone: 'green' | 'orange' | 'stone' | 'red' } {
+  const start = new Date(e.startsAt).getTime();
+  const ended = start + e.durationMin * 60_000 < Date.now();
+  if (e.status === 'ABIERTO' && ended) return { label: 'TERMINÓ', tone: 'stone' };
+  if (e.status === 'EN_CURSO' && start < Date.now() - 12 * 3_600_000) return { label: 'TERMINÓ', tone: 'stone' };
+  if (e.status === 'EN_CURSO') return { label: 'EN VIVO', tone: 'orange' };
+  return { label: e.status, tone: e.status === 'ABIERTO' ? 'green' : e.status === 'CANCELADO' ? 'red' : 'stone' };
+}
+export function StatusBadge({ e }: { e: { status: Status; startsAt: string; durationMin: number } }) {
+  const s = displayStatus(e);
+  return <Badge tone={s.tone}>{s.label}</Badge>;
+}

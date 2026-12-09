@@ -28,6 +28,14 @@ export enum OrganizerRole {
   HOST = 'HOST',
 }
 
+/** Posiciones de fútbol (sección 6 de la especificación). */
+export enum FootballPosition {
+  GK = 'GK', // Arquero
+  DF = 'DF', // Defensa
+  MF = 'MF', // Mediocampista
+  FW = 'FW', // Delantero
+}
+
 export enum EventStatus {
   ABIERTO = 'ABIERTO',
   EN_CURSO = 'EN_CURSO',

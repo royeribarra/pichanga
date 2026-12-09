@@ -33,6 +33,12 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS requerido}
       ADMIN_EMAIL: ${ADMIN_EMAIL:?ADMIN_EMAIL requerido}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      # Notificaciones push (opcional: sin estas claves quedan desactivadas)
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+      # Inicio de sesión con Google (opcional): ID de cliente OAuth de tipo "Aplicación web"
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
     volumes:
       - uploads:/data/uploads
     # Solo loopback: el proxy TLS (Caddy en el host) expone el API al exterior.

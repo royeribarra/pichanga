@@ -3,7 +3,7 @@
 # IMPORTANTE: en Amplify > Variables de entorno debe existir
 #   AMPLIFY_MONOREPO_APP_ROOT = apps/web      (igual que appRoot de abajo; sin ella el build falla)
 #   NEXT_PUBLIC_API_URL       = https://<api>  (se lee al compilar; si la cambias hay que redesplegar)
-# Más variables NEXT_PUBLIC_* (redes sociales) en docs/despliegue-aws.md.
+# Más variables NEXT_PUBLIC_* en docs/despliegue-aws.md: GOOGLE_CLIENT_ID, LEGAL_NAME/ID/ADDRESS, PRIVACY_EMAIL y redes sociales.
 version: 1
 applications:
   - appRoot: apps/web

@@ -9,6 +9,7 @@ import { AdminModule } from './admin/admin.module';
 import { OrganizersModule } from './organizers/organizers.module';
 import { MatchesModule } from './matches/matches.module';
 import { RealtimeModule } from './realtime/realtime';
+import { PushModule } from './push/push.module';
 import { HealthController } from './health.controller';
 
 @Module({
@@ -32,6 +33,7 @@ import { HealthController } from './health.controller';
       }),
     }),
     RealtimeModule,
+    PushModule,
     AuthModule,
     OrganizersModule,
     AdminModule,

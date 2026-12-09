@@ -3,10 +3,12 @@
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
+import { formatPhone } from '@/lib/phone';
 import { OrganizerAvatar } from '@/components/OrganizerAvatar';
 import { Badge, ErrorMsg } from '@/components/ui';
 import { api, ApiError } from '@/lib/api';
-import type { AdminOrganizer, AdminUser } from '@/lib/types';
+import { useAuth } from '@/lib/auth';
+import { SPORT_OPTIONS, type AdminOrganizer, type AdminUser } from '@/lib/types';
 
 const fmt = (iso: string) => new Date(iso).toLocaleDateString('es-PE', { day: 'numeric', month: 'short', year: 'numeric' });
 
@@ -156,10 +158,28 @@ export function PlayersList() {
   const [page, setPage] = useState(1);
   const [data, setData] = useState<{ items: AdminUser[]; total: number; pageSize: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
-
+  const [notice, setNotice] = useState<string | null>(null);
+  const [action, setAction] = useState<{ kind: 'suspend' | 'delete'; user: AdminUser } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [reload, setReload] = useState(0);
+  const { user: me } = useAuth();
+  async function run(fn: () => Promise<unknown>, ok: string) {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await fn();
+      setNotice(ok);
+      setReload((n) => n + 1);
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : 'Error de conexión');
+    } finally {
+      setBusy(false);
+      setAction(null);
+    }
+  }
   // Una búsqueda nueva vuelve a la primera página.
   useEffect(() => setPage(1), [q]);
-
   useEffect(() => {
     const t = setTimeout(() => {
       api<{ items: AdminUser[]; total: number; pageSize: number }>(`/admin/users?q=${encodeURIComponent(q.trim())}&page=${page}`)
@@ -170,7 +190,7 @@ export function PlayersList() {
         .catch((e) => setError(e instanceof ApiError ? e.message : 'Error de conexión'));
     }, 250);
     return () => clearTimeout(t);
-  }, [q, page]);
+  }, [q, page, reload]);
 
   const pages = data ? Math.max(1, Math.ceil(data.total / data.pageSize)) : 1;
 
@@ -186,6 +206,11 @@ export function PlayersList() {
         <input id="q" className="input" value={q} onChange={(e) => setQ(e.target.value)} autoComplete="off" />
       </div>
       <ErrorMsg error={error} />
+      {notice && (
+        <p role="status" className="rounded-lg bg-green-50 px-3 py-2 text-sm text-green-800">
+          {notice}
+        </p>
+      )}
       {!data && !error && <p className="text-sm text-stone-500">Cargando…</p>}
       {data?.items.length === 0 && <p className="text-sm text-stone-500">Sin resultados.</p>}
       {data && data.items.length > 0 && (
@@ -195,10 +220,11 @@ export function PlayersList() {
               <tr>
                 <th scope="col" className="py-1">Alias</th>
                 <th scope="col">Nombre y email</th>
-                <th scope="col">Pos.</th>
+                <th scope="col">Deportes</th>
                 <th scope="col">Nivel</th>
                 <th scope="col">Organizador</th>
                 <th scope="col">Alta</th>
+                <th scope="col">Estado</th>
               </tr>
             </thead>
             <tbody>
@@ -210,8 +236,15 @@ export function PlayersList() {
                   <td>
                     {u.name}
                     <span className="block text-xs text-stone-500">{u.email}</span>
+                    {u.phone && <span className="block text-xs text-stone-500">{formatPhone(u.phone)}</span>}
                   </td>
-                  <td>{u.position}</td>
+                  <td>
+                    {u.sports.length === 0 ? (
+                      <span className="text-stone-400">—</span>
+                    ) : (
+                      u.sports.map((s) => (s.position ? `${SPORT_OPTIONS.find((o) => o.value === s.sport)?.label ?? s.sport} (${s.position})` : (SPORT_OPTIONS.find((o) => o.value === s.sport)?.label ?? s.sport))).join(', ')
+                    )}
+                  </td>
                   <td>{u.level.toFixed(2)}</td>
                   <td>
                     {u.organizers.length === 0 ? (
@@ -230,11 +263,88 @@ export function PlayersList() {
                     )}
                   </td>
                   <td className="whitespace-nowrap">{fmt(u.createdAt)}</td>
+                  <td>
+                    {u.deletedAt ? (
+                      <Badge tone="stone">Eliminada</Badge>
+                    ) : u.active ? (
+                      <Badge tone="green">Activa</Badge>
+                    ) : (
+                      <>
+                        <Badge tone="red">Suspendida</Badge>
+                        {u.suspensionReason && <span className="block text-xs text-stone-500">{u.suspensionReason}</span>}
+                      </>
+                    )}
+                    {!u.deletedAt && u.role !== 'ADMIN' && u.id !== me?.id && (
+                      <span className="mt-1 flex flex-col items-start gap-1">
+                        {u.active ? (
+                          <button disabled={busy} className="btn-ghost px-2 py-1 text-xs" onClick={() => setAction({ kind: 'suspend', user: u })}>
+                            Suspender
+                          </button>
+                        ) : (
+                          <button
+                            disabled={busy}
+                            className="btn-ghost px-2 py-1 text-xs"
+                            onClick={() => run(() => api(`/admin/users/${u.id}/reactivate`, { method: 'POST' }), `Reactivada: ${u.alias}`)}
+                          >
+                            Reactivar
+                          </button>
+                        )}
+                        <button
+                          disabled={busy}
+                          className="px-2 py-1 text-xs font-semibold text-red-700 underline"
+                          onClick={() => setAction({ kind: 'delete', user: u })}
+                        >
+                          Eliminar
+                        </button>
+                      </span>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
+      )}
+      {action?.kind === 'suspend' && (
+        <ConfirmDialog
+          title={`¿Suspender a ${action.user.alias}?`}
+          confirmLabel="Sí, suspender"
+          reasonLabel="Motivo (opcional, solo lo ves tú)"
+          busy={busy}
+          onCancel={() => setAction(null)}
+          onConfirm={(reason) =>
+            run(() => api(`/admin/users/${action.user.id}/suspend`, { method: 'POST', body: { reason } }), `Suspendida: ${action.user.alias}`)
+          }
+        >
+          <ul className="list-disc space-y-1 pl-5">
+            <li>
+              <strong>No podrá entrar</strong> y sus sesiones abiertas se cierran al instante.
+            </li>
+            <li>Sus inscripciones y datos se conservan. Si tiene cupo en una pichanga, el organizador puede quitarlo.</li>
+            <li>Puedes reactivarla cuando quieras.</li>
+          </ul>
+        </ConfirmDialog>
+      )}
+      {action?.kind === 'delete' && (
+        <ConfirmDialog
+          title={`¿Eliminar la cuenta de ${action.user.alias}?`}
+          confirmLabel="Sí, eliminar para siempre"
+          busy={busy}
+          onCancel={() => setAction(null)}
+          onConfirm={() =>
+            run(() => api(`/admin/users/${action.user.id}`, { method: 'DELETE' }), `Cuenta eliminada: ${action.user.alias}`)
+          }
+        >
+          <p>
+            <strong>No se puede deshacer.</strong> Úsalo cuando la persona pida borrar sus datos o para cuentas de prueba.
+          </p>
+          <ul className="list-disc space-y-1 pl-5">
+            <li>Se borran su nombre, correo, celular, alias, deportes, vínculo con Google, notificaciones y comprobantes de pago.</li>
+            <li>Sale de los organizadores donde es host. Si es dueño de alguno, no se puede eliminar hasta pasarlo a otro dueño.</li>
+            <li>Se cancelan sus inscripciones en pichangas que aún no empiezan y el cupo pasa a la lista de espera.</li>
+            <li>Los partidos ya jugados se conservan como «Usuario eliminado».</li>
+          </ul>
+        </ConfirmDialog>
       )}
       {pages > 1 && (
         <nav aria-label="Paginación" className="flex items-center justify-between text-sm">

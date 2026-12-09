@@ -27,6 +27,29 @@
   --color-ink: #1c1917; /* texto sobre rellenos de marca */
   --color-snow: #ffffff; /* blanco fijo para texto sobre rellenos oscuros o rojos; NO cambia en modo cancha (a diferencia de white) */
   --color-court: #0d1726; /* azul noche */
+  /*
+   * Grises de texto un punto más oscuros que los de Tailwind, para leer mejor sobre el papel crema
+   * (500 ≈ 8.5:1, 600 ≈ 11:1, 700 ≈ 14:1). El tema cancha los reasigna abajo.
+   */
+  --color-stone-500: #4f4943;
+  --color-stone-600: #3a3531;
+  --color-stone-700: #2b2723;
+  /*
+   * Color por deporte (ver lib/sport-style.ts). 500: franjas y bordes. 800 sobre 50: texto de etiquetas
+   * (contraste >= 7:1). Fútbol = verde cancha, básquet = naranja balón, otro = azul.
+   */
+  --color-futbol-50: #ecfdf3;
+  --color-futbol-200: #a7f3c4;
+  --color-futbol-500: #16a34a;
+  --color-futbol-800: #14532d;
+  --color-basket-50: #fff4e8;
+  --color-basket-200: #ffcc99;
+  --color-basket-500: #f97316;
+  --color-basket-800: #7c2d12;
+  --color-otro-50: #eff6ff;
+  --color-otro-200: #bfdbfe;
+  --color-otro-500: #3b82f6;
+  --color-otro-800: #1e3a8a;
 }
 
 /* Cancha: reasigna los neutros a una escala azul noche. Todo lo que usa stone-*, white o brand-* se adapta solo. */
@@ -48,12 +71,24 @@
   --color-brand-600: #ffa04d;
   --color-brand-50: #2a2133;
   --color-brand-200: #5a3b2a;
+  /* Etiquetas de deporte sobre fondo oscuro: relleno tenue y texto claro */
+  --color-futbol-50: #12351f;
+  --color-futbol-200: #1f5a35;
+  --color-futbol-800: #9be8b5;
+  --color-basket-50: #3a2414;
+  --color-basket-200: #6b3a17;
+  --color-basket-800: #ffc48f;
+  --color-otro-50: #15284a;
+  --color-otro-200: #26457a;
+  --color-otro-800: #b8d4ff;
   color-scheme: dark;
 }
 
 @layer base {
   body {
     @apply bg-paper text-stone-900 antialiased;
+    /* Nunito a 400 se ve delgada en pantallas de celular */
+    font-weight: 500;
   }
   h1,
   h2,

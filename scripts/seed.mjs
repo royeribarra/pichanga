@@ -103,18 +103,22 @@ async function uploadProof(player, reservationId) {
   if (!res.ok) throw new Error(`proof ${player.name}: ${res.status} ${await res.text()}`);
 }
 
-async function account(email, name, alias, position, level) {
+async function account(email, name, alias, level, sports, phone) {
   const reg = await fetch(`${API}/auth/register`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ email, password: PASSWORD, name, alias, position, level }),
+    body: JSON.stringify({ email, password: PASSWORD, name, alias, level, sports, phone, acceptPrivacy: true }),
   });
   if (reg.ok) return { ...(await reg.json()), created: true };
   if (reg.status !== 409) throw new Error(`register ${email}: ${reg.status} ${await reg.text()}`);
   const login = await call('POST', '/auth/login', { body: { email, password: PASSWORD } });
-  if (login.user.alias !== alias) {
-    // Cuentas previas al alias obligatorio reciben uno automático; se corrige al deseado si está libre.
-    const u = await call('PATCH', '/auth/me', { token: login.token, body: { alias } }).catch(() => login.user);
-    login.user = u;
+  // Cuentas previas al alias o a los deportes: se actualizan a los valores del seed (idempotente).
+  const patch = {};
+  if (login.user.alias !== alias) patch.alias = alias;
+  const norm = (list) => JSON.stringify([...(list ?? [])].map((x) => [x.sport, x.position ?? null]).sort());
+  if (norm(login.user.sports) !== norm(sports)) patch.sports = sports;
+  if (phone && login.user.phone !== `+51${phone}`) patch.phone = phone;
+  if (Object.keys(patch).length > 0) {
+    login.user = await call('PATCH', '/auth/me', { token: login.token, body: patch }).catch(() => login.user);
   }
   return login;
 }
@@ -127,7 +131,7 @@ async function organizer(admin, owner, name, description) {
 
 /** Crea el evento si no existe uno con el mismo título para ese organizador. */
 async function event(host, org, spec) {
-  const found = (await call('GET', `/events?organizerId=${org.id}`)).find((e) => e.title === spec.title);
+  const found = (await call('GET', `/events?organizerId=${org.id}&when=all`)).find((e) => e.title === spec.title);
   if (found) {
     console.log(`  = ya existe: ${spec.title}`);
     if (!found.locationName) {
@@ -200,21 +204,37 @@ const ALIASES = [
   'carlitos', 'mateo10', 'gus_rios', 'fabri_l', 'joaqui', 'brunotorres', 'piero_g', 'nico_s', 'italo.c',
 ];
 
+// Deportes de interés: la mayoría juega básquet; cada 3.º también fútbol; jugador16 y jugador17 solo fútbol
+// (su portada abre filtrada por Fútbol).
+// La posición es opcional: jugador17 (i = 16) no define ninguna para mostrarlo.
+const FOOT_POS = ['GK', 'DF', 'MF', 'FW'];
+const SPORTS_BY_PLAYER = (i) => {
+  const basket = { sport: 'BASQUETBOL', position: POS[i % 5] };
+  if (i === 15) return [{ sport: 'FUTBOL', position: 'GK' }];
+  if (i === 16) return [{ sport: 'FUTBOL', position: null }];
+  if (i % 3 === 0) return [basket, { sport: 'FUTBOL', position: FOOT_POS[i % 4] }];
+  return [basket];
+};
+
 console.log(`Sembrando en ${API}\n`);
 
 console.log('Usuarios');
-// El admin lo crea la API al arrancar con ADMIN_EMAIL / ADMIN_PASSWORD (ver .env).
+// El admin lo crea la API al arrancar con ADMIN_EMAIL / ADMIN_PASSWORD (ver .env). Es único: pasa aquí su email y
+// la contraseña real de esa cuenta si ya existía (por ejemplo, ADMIN_EMAIL=royeribarrao@gmail.com ADMIN_PASSWORD=...).
 const ADMIN_EMAIL = process.env.ADMIN_EMAIL ?? 'admin@pichanga.test';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD ?? PASSWORD;
 const admin = await call('POST', '/auth/login', { body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD } }).catch(() => {
   throw new Error(`No pude ingresar como admin (${ADMIN_EMAIL}). Define ADMIN_EMAIL/ADMIN_PASSWORD iguales a los del .env de la API.`);
 });
-const hostP = await account('host.proplay@pichanga.test', 'Host Proplay', 'hostproplay', 'PG', 4);
-const hostC = await account('host.chifafest@pichanga.test', 'Host Chifafest', 'hostchifa', 'SG', 3.5);
+const hostP = await account('host.proplay@pichanga.test', 'Host Proplay', 'hostproplay', 4, [{ sport: 'BASQUETBOL', position: 'PG' }], '900000100');
+const hostC = await account('host.chifafest@pichanga.test', 'Host Chifafest', 'hostchifa', 3.5, [
+  { sport: 'FUTBOL', position: 'MF' },
+  { sport: 'BASQUETBOL', position: 'SG' },
+], '900000200');
 const players = [];
 for (let i = 0; i < 17; i++) {
   const n = i + 1;
-  const acc = await account(`jugador${String(n).padStart(2, '0')}@pichanga.test`, NAMES[i], ALIASES[i], POS[i % 5], LEVELS[i]);
+  const acc = await account(`jugador${String(n).padStart(2, '0')}@pichanga.test`, NAMES[i], ALIASES[i], LEVELS[i], SPORTS_BY_PLAYER(i), `9000000${String(n).padStart(2, '0')}`);
   players.push({ ...acc, n, name: ALIASES[i] });
 }
 console.log('  2 hosts + 17 jugadores listos');
@@ -232,6 +252,14 @@ const chifa = await organizer(admin, hostC, 'Chifafest', 'Pichangas y torneos re
       body: { name: 'Hoops Lima', description: 'Pichangas de básquet los domingos en Surco.', coordinatedWithAdmin: true },
     });
     console.log('  + solicitud pendiente: Hoops Lima (jugador03)');
+  }
+}
+
+// Número de contacto de cada organizador (lo publica su dueño; lo ven los usuarios con sesión). Números de prueba.
+for (const [org, host, phone] of [[proplay, hostP, '900111222'], [chifa, hostC, '900333444']]) {
+  const detail = await call('GET', `/organizers/${org.id}`, { token: host.token });
+  if (detail.contactPhone !== `+51${phone}`) {
+    await call('PATCH', `/organizers/${org.id}/contact`, { token: host.token, body: { contactPhone: phone } });
   }
 }
 
@@ -255,7 +283,8 @@ console.log('Eventos Proplay');
 // 1) Evento programado, ABIERTO, con todos los estados de reserva.
 {
   const { ev, isNew } = await event(hostP, proplay, {
-    title: 'Pichanga Parque Kennedy (mañana 7pm)',
+    // Sin fechas relativas en el título ("mañana"): el título no cambia y la fecha sí.
+    title: 'Pichanga Parque Kennedy 7pm',
     startsAt: tomorrow19.toISOString(),
     baseCapacity: 15,
     maxCapacity: 16, // 17 jugadores => 1 queda en lista de espera
@@ -354,6 +383,29 @@ console.log('Eventos Chifafest');
   }
 }
 
+// 7) Fútbol con lista armada por el organizador (sin cuentas): 2 horarios diarios, 21:00 y 22:00.
+{
+  const title = 'Fútbol 7 de la noche (lista del organizador)';
+  const serie = await call('POST', '/events/series', {
+    token: hostC.token,
+    body: {
+      sport: 'FUTBOL', title, locationName: PLACE, locationUrl: MAPS_KENNEDY, durationMin: 60, fee: 10,
+      baseCapacity: 10, maxCapacity: 10, hostManaged: true, paymentInfo: `Yape / Plin: 988 777 666 (${hostC.user.name})`, slots: ['21:00', '22:00'], days: [0, 1, 2, 3, 4, 5, 6], daysAhead: 3,
+    },
+  });
+  console.log(`  + serie de fútbol: ${serie.createdCount} horarios creados, ${serie.alreadyExisted} ya existían`);
+  const upcoming = (await call('GET', `/events?organizerId=${chifa.id}&when=upcoming`)).filter((e) => e.title === title);
+  const roster = ['Juan Pérez', 'Luis R.', 'Carlos', 'Mateo', 'Diego', 'Pedro', 'Sergio', 'Andrés', 'Marco', 'Renzo', 'Fabrizio', 'Piero'];
+  // [evento, cuántos ya pagaron]. Con cupo 10, los 2 últimos del primer horario quedan como suplentes.
+  for (const [ev, paidUpTo] of [[upcoming[0], 7], [upcoming[1], 3]]) {
+    if (!ev) continue;
+    const current = await call('GET', `/events/${ev.id}/participants`);
+    if (current.items.length > 0) continue; // idempotente
+    await call('POST', `/events/${ev.id}/guests`, { token: hostC.token, body: { names: roster.slice(0, paidUpTo), paid: true } });
+    await call('POST', `/events/${ev.id}/guests`, { token: hostC.token, body: { names: roster.slice(paidUpTo), paid: false } });
+  }
+}
+
 // 6) Pichanga cancelada (banner de cancelación).
 {
   const { ev } = await event(hostC, chifa, {
@@ -366,6 +418,21 @@ console.log('Eventos Chifafest');
   }
 }
 
+// 8) Agenda de 2 semanas para ver la paginación de la portada (10 por página): ~24 pichangas de los tres deportes.
+//    POST /events/series no duplica horarios existentes, así que volver a correr el seed no crea copias. Al ser
+//    relativa a hoy, cada vez que se corre agrega los días nuevos que faltan.
+{
+  const MAPS = (q) => `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q)}`;
+  const agenda = [
+    [hostC, { sport: 'FUTBOL', title: 'Fulbito de la tarde', locationName: 'Losa del Parque Kennedy, Miraflores', durationMin: 60, fee: 10, hostManaged: true, paymentInfo: `Yape / Plin: 988 777 666 (${hostC.user.name})`, baseCapacity: 14, maxCapacity: 16, slots: ['18:00'], days: [0, 1, 2, 3, 4, 5, 6] }],
+    [hostP, { sport: 'BASQUETBOL', title: 'Básquet nocturno Proplay', locationName: 'Polideportivo Proplay, San Isidro', durationMin: 120, fee: 15, baseCapacity: 15, maxCapacity: 20, paymentInfo: `Yape / Plin: 999 888 777 (${hostP.user.name})\nTransferencia BCP: 191-12345678-0-12`, slots: ['20:00'], days: [1, 3, 5] }],
+    [hostC, { sport: 'OTRO', title: 'Vóley mixto de playa', locationName: 'Playa Waikiki, Miraflores', durationMin: 90, fee: 5, hostManaged: true, paymentInfo: `Yape / Plin: 988 777 666 (${hostC.user.name})`, baseCapacity: 12, maxCapacity: 14, slots: ['10:00'], days: [6, 0] }],
+  ];
+  for (const [host, spec] of agenda) {
+    const r = await call('POST', '/events/series', { token: host.token, body: { ...spec, locationUrl: MAPS(spec.locationName), daysAhead: 14 } });
+    console.log(`  + agenda "${spec.title}": ${r.createdCount} creadas, ${r.alreadyExisted} ya existían`);
+  }
+}
 console.log(`
 Listo. Contraseña de todas las cuentas: ${PASSWORD}
 
@@ -377,11 +444,17 @@ ORGANIZADOR (vista host)
   host.chifafest@pichanga.test   -> Chifafest  (eventos 4-5, fútbol y básquet)
 
 JUGADOR (vista jugador), jugadorNN@pichanga.test
-  Evento "Parque Kennedy (mañana 7pm)":
+  Evento "Pichanga Parque Kennedy 7pm" (al día siguiente de correr el seed):
+    jugador16 y jugador17 solo juegan fútbol (portada filtrada); jugador01, 04, 07... básquet y fútbol; el resto básquet.
     jugador01-10 CONFIRMADO  | 11-13 comprobante en revisión | 14-16 pendiente de pago | 17 lista de espera
+  Chifafest "Fútbol 7 de la noche": SIN cuentas. Lista armada por el organizador, con 🪙 de quien pagó y suplentes (21:00 y 22:00). Se ve sin iniciar sesión.
   Evento "EN VIVO": botón "Ver en vivo" (TikTok del evento). Chifafest "CANCELADA por lluvia": banner de cancelación.
+  Agenda de 2 semanas (portada con 3 páginas): "Fulbito de la tarde" diario 18:00, "Básquet nocturno Proplay" lun/mié/vie 20:00, "Vóley mixto de playa" sáb/dom 10:00.
   Evento "EN VIVO" y "FINALIZADA": los 17 jugaron (3 equipos: 6/6/5, regla del 6to hombre)
   Chifafest fútbol: 05 rechazado, 06 cancelado, 07 pendiente, 08 y 09 agregados por el organizador (08 sin cuota), y el propio host jugando | Chifafest básquet: 11 promovido, 12 en espera
+
+Celulares (números de prueba): jugadorNN = 9000000NN, host Proplay = 900000100, host Chifafest = 900000200.
+  Contacto de organizador: Proplay 900 111 222, Chifafest 900 333 444 (visibles solo con sesión en cada evento).
 
 Pruebas sugeridas
   - Como Host Proplay: valida los 3 comprobantes de 11-13, haz check-in y genera equipos (con 10-16 jugadores cambia el nº de equipos).

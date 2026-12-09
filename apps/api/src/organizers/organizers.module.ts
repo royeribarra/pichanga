@@ -13,6 +13,7 @@ import {
   Param,
   ParseUUIDPipe,
   Delete,
+  Patch,
   Post,
   Query,
   Res,
@@ -28,7 +29,9 @@ import { resolve } from 'path';
 import { MIME, removeQuietly, sniffFile } from '../common/image';
 import { UPLOADS_DIR } from '../events/events.module';
 import { InjectRepository, TypeOrmModule } from '@nestjs/typeorm';
-import { Equals, IsBoolean, IsEmail, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { Transform } from 'class-transformer';
+import { Equals, IsBoolean, IsEmail, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
+import { E164, PHONE_MSG, normalizePhone } from '../domain/phone';
 import { EventsModule } from '../events/events.module';
 import { EventsService } from '../events/events.service';
 import { DataSource, EntityManager, In, Repository } from 'typeorm';
@@ -41,9 +44,15 @@ const MAX_LOGO_BYTES = 1024 * 1024;
 const LOGO_EXT: Record<string, string> = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' };
 
 /** Datos públicos de un organizador: sin la ruta del logo, solo una versión para cachear. */
-function publicOrg(o: Organizer) {
-  const { logoPath, logoUpdatedAt, ...rest } = o;
-  return { ...rest, logoVersion: logoPath ? (logoUpdatedAt?.getTime() ?? 1) : null };
+/** `contact` debe pedirse por nombre: así un `.map(publicOrg)` no puede activarlo con el índice del arreglo. */
+function publicOrg(o: Organizer, opts: { contact?: boolean } = {}) {
+  const { logoPath, logoUpdatedAt, contactPhone, ...rest } = o;
+  return {
+    ...rest,
+    logoVersion: logoPath ? (logoUpdatedAt?.getTime() ?? 1) : null,
+    // El número de contacto solo se entrega a usuarios con sesión (evita que un rastreador lo recoja de las páginas públicas).
+    ...(opts.contact && { contactPhone }),
+  };
 }
 
 class RequestOrganizerDto {
@@ -65,6 +74,10 @@ class DeactivateDto {
   @IsOptional() @IsString() @MaxLength(300) reason?: string;
   /** También cancela las pichangas abiertas o en curso del organizador. */
   @IsOptional() @IsBoolean() cancelActiveEvents?: boolean;
+}
+class ContactDto {
+  /** Vacío o null lo quita. */
+  @IsOptional() @Transform(({ value }) => normalizePhone(value)) @Matches(E164, { message: PHONE_MSG }) contactPhone?: string | null;
 }
 class AddMemberDto {
   @IsEmail() email: string;
@@ -169,14 +182,14 @@ export class OrganizersService {
   async adminCreate(dto: AdminCreateOrganizerDto) {
     const owner = await this.users.findOne({ where: { email: dto.ownerEmail.toLowerCase() } });
     if (!owner) throw new NotFoundException('No existe un usuario con ese email');
-    return this.ds.transaction((m) => this.createFor(m, owner.id, dto.name.trim(), dto.description)).then(publicOrg);
+    return this.ds.transaction((m) => this.createFor(m, owner.id, dto.name.trim(), dto.description)).then((o) => publicOrg(o));
   }
 
   // ---- lectura ----
 
   /** Listado público: solo organizadores activos. */
   list() {
-    return this.orgs.find({ where: { active: true }, order: { name: 'ASC' } }).then((os) => os.map(publicOrg));
+    return this.orgs.find({ where: { active: true }, order: { name: 'ASC' } }).then((os) => os.map((o) => publicOrg(o)));
   }
 
   async deactivate(id: string, reason?: string, cancelActiveEvents = false) {
@@ -207,7 +220,7 @@ export class OrganizersService {
   async mine(userId: string) {
     const rows = await this.members.find({ where: { userId } });
     const orgs = rows.length ? await this.orgs.find({ where: { id: In(rows.map((r) => r.organizerId)) } }) : [];
-    return orgs.map((o) => ({ ...publicOrg(o), role: rows.find((r) => r.organizerId === o.id)!.role }));
+    return orgs.map((o) => ({ ...publicOrg(o, { contact: true }), role: rows.find((r) => r.organizerId === o.id)!.role }));
   }
 
   async detail(id: string, userId?: string) {
@@ -220,7 +233,7 @@ export class OrganizersService {
     // El equipo del organizador y el administrador ven la lista de miembros.
     const canSeeMembers = !!me || isAdmin;
     return {
-      ...publicOrg(org),
+      ...publicOrg(org, { contact: !!userId }),
       active: org.active,
       myRole: me?.role ?? null,
       canManageMembers: me?.role === OrganizerRole.OWNER || isAdmin,
@@ -232,13 +245,26 @@ export class OrganizersService {
 
   // ---- logo ----
 
+  async setContact(orgId: string, actorId: string, contactPhone: string | null) {
+    const org = await this.orgs.findOne({ where: { id: orgId } });
+    if (!org) throw new NotFoundException('Organizador no encontrado');
+    await this.assertOwnerOrAdmin(orgId, actorId, 'Solo el dueño o el administrador pueden cambiar el número de contacto');
+    org.contactPhone = contactPhone;
+    await this.orgs.save(org);
+    return publicOrg(org, { contact: true });
+  }
+
   private async assertCanEditLogo(orgId: string, actorId: string) {
+    await this.assertOwnerOrAdmin(orgId, actorId, 'Solo el dueño o el administrador pueden cambiar el logo');
+  }
+
+  private async assertOwnerOrAdmin(orgId: string, actorId: string, message: string) {
     const [m, actor] = await Promise.all([
       this.members.findOne({ where: { organizerId: orgId, userId: actorId } }),
       this.users.findOne({ where: { id: actorId } }),
     ]);
     if (m?.role !== OrganizerRole.OWNER && actor?.role !== UserRole.ADMIN) {
-      throw new ForbiddenException('Solo el dueño o el administrador pueden cambiar el logo');
+      throw new ForbiddenException(message);
     }
   }
 
@@ -354,6 +380,11 @@ export class OrganizersController {
   setLogo(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @UploadedFile() file?: Express.Multer.File) {
     if (!file) throw new BadRequestException('Falta el archivo "file" (máx. 1 MB)');
     return this.svc.setLogo(id, u.id, file.path);
+  }
+
+  @UseGuards(JwtAuthGuard) @Patch(':id/contact')
+  setContact(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ContactDto) {
+    return this.svc.setContact(id, u.id, dto.contactPhone ?? null);
   }
 
   @UseGuards(JwtAuthGuard) @Delete(':id/logo')

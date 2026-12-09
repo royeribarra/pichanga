@@ -4,41 +4,28 @@ import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
+import { HostParticipants } from '@/components/HostParticipants';
+import { PhoneLinks } from '@/components/PhoneLinks';
 import { Badge, ErrorMsg } from '@/components/ui';
-import { api, ApiError, fetchProofUrl } from '@/lib/api';
+import { api, ApiError } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { useLiveResource } from '@/lib/hooks';
-import { STATUS_LABEL, type LiveState, type PichangaEvent, type Reservation } from '@/lib/types';
+import { ProofViewer } from '@/components/ProofViewer';
+import { notifyPendingChanged } from '@/lib/pending';
+import { STATUS_LABEL, positionOf, type LiveState, type PichangaEvent, type Reservation, type Sport, type SportProfile } from '@/lib/types';
 
-function ProofViewer({ reservationId }: { reservationId: string }) {
-  const [url, setUrl] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  if (url) {
-    // eslint-disable-next-line @next/next/no-img-element
-    return <img src={url} alt="Comprobante de pago" className="mt-2 max-h-80 rounded-lg border" />;
-  }
-  return (
-    <>
-      <button
-        className="btn-ghost"
-        onClick={() => fetchProofUrl(reservationId).then(setUrl).catch((e) => setError(e instanceof ApiError ? e.message : 'Error'))}
-      >
-        Ver comprobante
-      </button>
-      {error && <span className="ml-2 rounded-md bg-red-50 px-2 py-1 text-xs text-red-700">{error}</span>}
-    </>
-  );
-}
+/** " · PG" si hay posición; vacío si el jugador no la definió. */
+const posLabel = (p: string | null) => (p ? ` · ${p}` : '');
 
 interface Found {
   id: string;
   alias: string;
-  position: string;
+  sports: SportProfile[];
   level: number;
 }
 
 /** El organizador suma a alguien directamente (p. ej. acordado por interno), con o sin cuota. */
-function AddPlayer({ eventId, disabled, onAdded }: { eventId: string; disabled: boolean; onAdded: () => void }) {
+function AddPlayer({ eventId, sport, disabled, onAdded }: { eventId: string; sport: Sport; disabled: boolean; onAdded: () => void }) {
   const [q, setQ] = useState('');
   const [results, setResults] = useState<Found[]>([]);
   const [waived, setWaived] = useState(false);
@@ -90,7 +77,7 @@ function AddPlayer({ eventId, disabled, onAdded }: { eventId: string; disabled: 
           {results.map((p) => (
             <li key={p.id} className="flex items-center justify-between gap-2 py-2 text-sm">
               <span>
-                {p.alias} <span className="text-stone-500">· {p.position} · {p.level}</span>
+                {p.alias} <span className="text-stone-500">{posLabel(positionOf(p.sports, sport))}{sport === 'BASQUETBOL' ? ` · ${p.level}` : ''}</span>
               </span>
               <button className="btn-ghost" disabled={disabled} onClick={() => add(p)}>
                 Agregar
@@ -133,10 +120,12 @@ export default function HostPage() {
   if (!ev.data) return <ErrorMsg error={ev.error ?? 'Evento no encontrado'} />;
   if (!user || !ev.data.canManage) return <ErrorMsg error="Solo los hosts del organizador pueden ver este panel." />;
 
+  const sport = ev.data.sport;
   const list = res.data ?? [];
   const pending = list.filter((r) => r.status === 'COMPROBANTE_ENVIADO');
   const confirmed = list.filter((r) => r.status === 'CONFIRMADO');
-  const waiting = list.filter((r) => ['PENDIENTE_PAGO', 'LISTA_ESPERA'].includes(r.status));
+  const managed = ev.data.hostManaged;
+  const waiting = list.filter((r) => (managed ? ['PENDIENTE_PAGO'] : ['PENDIENTE_PAGO', 'LISTA_ESPERA']).includes(r.status));
   const present = confirmed.filter((r) => r.courtStatus === 'CHECKED_IN').length;
   const status = ev.data.status;
 
@@ -150,6 +139,8 @@ export default function HostPage() {
       </div>
       <ErrorMsg error={error} />
 
+      {/* Comprobantes por validar: en todas las pichangas (también en listas del organizador, donde los jugadores con
+          cuenta pueden apuntarse y pagar). */}
       <section className="card space-y-2" aria-labelledby="validar">
         <h2 id="validar" className="font-semibold">
           Comprobantes por validar ({pending.length})
@@ -159,17 +150,22 @@ export default function HostPage() {
           <div key={r.id} className="rounded-lg border border-stone-200 p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-medium">
-                {r.user?.alias} <span className="text-sm text-stone-500">({r.user?.fullName}) · {r.user?.position} · nivel {r.user?.level}</span>
+                {r.user?.alias} <span className="text-sm text-stone-500">({r.user?.fullName}){posLabel(positionOf(r.user?.sports, sport))}{sport === 'BASQUETBOL' ? ` · nivel ${r.user?.level}` : ''}</span>
               </span>
               <div className="flex gap-2">
-                <button disabled={busy} className="btn-primary" onClick={() => act(() => api(`/reservations/${r.id}/confirm`, { method: 'POST' }))}>
+                <button disabled={busy} className="btn-primary" onClick={() => act(() => api(`/reservations/${r.id}/confirm`, { method: 'POST' }).then(notifyPendingChanged))}>
                   Confirmar
                 </button>
-                <button disabled={busy} className="btn-danger" onClick={() => act(() => api(`/reservations/${r.id}/reject`, { method: 'POST' }))}>
+                <button disabled={busy} className="btn-danger" onClick={() => act(() => api(`/reservations/${r.id}/reject`, { method: 'POST' }).then(notifyPendingChanged))}>
                   Rechazar
                 </button>
               </div>
             </div>
+            {r.user?.phone && (
+              <p className="mt-1">
+                <PhoneLinks phone={r.user.phone} compact />
+              </p>
+            )}
             <div className="mt-2">
               <ProofViewer reservationId={r.id} />
             </div>
@@ -177,12 +173,16 @@ export default function HostPage() {
         ))}
         {waiting.length > 0 && (
           <p className="text-sm text-stone-500">
-            Sin comprobante / en espera: {waiting.map((r) => `${r.user?.alias} (${STATUS_LABEL[r.status]})`).join(', ')}
+            {ev.data.hostManaged ? 'Sin comprobante todavía' : 'Sin comprobante / en espera'}: {waiting.map((r) => `${r.user?.alias} (${STATUS_LABEL[r.status]})`).join(', ')}
           </p>
         )}
       </section>
+      {ev.data.hostManaged ? (
+        <HostParticipants event={ev.data} reservations={list} onChanged={() => { ev.reload(); res.reload(); }} />
+      ) : (
+        <>
 
-      {status === 'ABIERTO' && <AddPlayer eventId={id} disabled={busy} onAdded={() => { ev.reload(); res.reload(); }} />}
+      {status === 'ABIERTO' && <AddPlayer eventId={id} sport={ev.data.sport} disabled={busy} onAdded={() => { ev.reload(); res.reload(); }} />}
 
       <section className="card space-y-2" aria-labelledby="checkin">
         <h2 id="checkin" className="font-semibold">
@@ -193,7 +193,12 @@ export default function HostPage() {
           {confirmed.map((r) => (
             <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
               <span>
-                {r.user?.alias} <span className="text-stone-500">({r.user?.fullName}) · {r.user?.position} · {r.user?.level}</span>
+                {r.user?.alias} <span className="text-stone-500">({r.user?.fullName}){posLabel(positionOf(r.user?.sports, sport))}{sport === 'BASQUETBOL' ? ` · ${r.user?.level}` : ''}</span>
+                {r.user?.phone && (
+                  <span className="mt-0.5 block">
+                    <PhoneLinks phone={r.user.phone} compact />
+                  </span>
+                )}
                 {r.feeWaived && <> <Badge tone="blue">Sin cuota</Badge></>}
                 {r.addedByHost && !r.feeWaived && <> <Badge tone="stone">Agregado por host</Badge></>}
               </span>
@@ -219,6 +224,8 @@ export default function HostPage() {
           ))}
         </ul>
       </section>
+        </>
+      )}
 
       {ev.data.engineEnabled && (
       <section className="card space-y-3" aria-labelledby="equipos">
@@ -255,7 +262,7 @@ export default function HostPage() {
                 <ol className="mt-1 text-sm">
                   {t.members.map((m, i) => (
                     <li key={m.userId} className={i >= 5 ? 'text-stone-500' : ''}>
-                      {m.alias} · {m.position} · {m.level}
+                      {m.alias}{posLabel(m.position)} · {m.level}
                       {i >= 5 && ' (banca)'}
                     </li>
                   ))}

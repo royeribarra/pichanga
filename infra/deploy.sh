@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Despliega api + db en la EC2 (2 contenedores) vía rsync + docker compose.
-# Uso: ADMIN_EMAIL=tu@correo.com CORS_ORIGINS=https://main.xxxx.amplifyapp.com ./infra/deploy.sh ec2-user@<IP> [ruta/a/key.pem]
+# Uso: ADMIN_EMAIL=tu@correo.com CORS_ORIGINS=https://main.xxxx.amplifyapp.com \
+#      [GOOGLE_CLIENT_ID=xxxx.apps.googleusercontent.com] ./infra/deploy.sh ec2-user@<IP> [ruta/a/key.pem]
+# CORS_ORIGINS y GOOGLE_CLIENT_ID se pueden volver a pasar en despliegues siguientes para actualizarlos.
 set -euo pipefail
 
 TARGET="${1:?Uso: $0 usuario@host [key.pem]}"
@@ -15,10 +17,10 @@ ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p $REMOTE_DIR"
 # Se ejecuta desde la raíz del repo para que las rutas relativas sean estables.
 (cd "$ROOT" && rsync -azR --delete -e "ssh ${SSH_OPTS[*]}" \
   --exclude node_modules --exclude dist --exclude uploads --exclude '*.tsbuildinfo' \
-  ./apps/api ./docker-compose.yml ./infra/backup.sh "$TARGET:$REMOTE_DIR/")
+  ./apps/api ./docker-compose.yml ./infra/backup.sh ./infra/datos-personales "$TARGET:$REMOTE_DIR/")
 
 # Primera vez: genera .env con secretos aleatorios (nunca se sobrescribe).
-ssh "${SSH_OPTS[@]}" "$TARGET" CORS="${CORS_ORIGINS:-}" ADMIN="${ADMIN_EMAIL:-}" bash -s <<'REMOTE'
+ssh "${SSH_OPTS[@]}" "$TARGET" CORS="${CORS_ORIGINS:-}" ADMIN="${ADMIN_EMAIL:-}" GOOGLE="${GOOGLE_CLIENT_ID:-}" bash -s <<'REMOTE'
 set -euo pipefail
 cd /home/ec2-user/pichanga
 if [[ ! -f .env ]]; then
@@ -38,7 +40,22 @@ EOF
 elif [[ -n "$CORS" ]]; then
   sed -i "s|^CORS_ORIGINS=.*|CORS_ORIGINS=$CORS|" .env
 fi
+# Inicio de sesión con Google (opcional): el ID de cliente no es secreto; se agrega o reemplaza si se pasa.
+if [[ -n "$GOOGLE" ]]; then
+  sed -i '/^GOOGLE_CLIENT_ID=/d' .env
+  echo "GOOGLE_CLIENT_ID=$GOOGLE" >> .env
+fi
 docker compose up -d --build
+# Claves VAPID de notificaciones push: se generan una sola vez. Cambiarlas invalida todas las suscripciones.
+if ! grep -q '^VAPID_PRIVATE_KEY=.' .env; then
+  KEYS=$(docker compose run --rm --no-deps -T api node -e "const k=require('web-push').generateVAPIDKeys();console.log(k.publicKey+' '+k.privateKey)")
+  read -r PUB PRIV <<<"$KEYS"
+  [[ -n "$PUB" && -n "$PRIV" ]] || { echo "No se pudieron generar las claves VAPID"; exit 1; }
+  sed -i '/^VAPID_/d' .env
+  printf 'VAPID_PUBLIC_KEY=%s\nVAPID_PRIVATE_KEY=%s\nVAPID_SUBJECT=mailto:%s\n' "$PUB" "$PRIV" "$(grep '^ADMIN_EMAIL=' .env | cut -d= -f2-)" >> .env
+  docker compose up -d api
+  echo "Claves VAPID generadas (notificaciones push activas)."
+fi
 docker image prune -f >/dev/null
 chmod +x infra/backup.sh
 # Backup diario 03:00 (idempotente)

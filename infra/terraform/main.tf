@@ -38,6 +38,23 @@ variable "volume_size_gb" {
   default = 30
 }
 
+variable "api_domain" {
+  description = "Nombre completo de la API, p. ej. api.midominio.com. Vacío = se usa <ip>.sslip.io (sin dominio propio)."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.api_domain == "" || can(regex("^([a-z0-9]([a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,}$", var.api_domain))
+    error_message = "api_domain debe ser un nombre de dominio en minúsculas, p. ej. api.midominio.com (sin https:// ni barras)."
+  }
+}
+
+variable "route53_zone_name" {
+  description = "Zona alojada de Route 53 donde crear el registro A de api_domain, p. ej. midominio.com. Vacío = no se toca DNS (créalo tú donde esté tu dominio)."
+  type        = string
+  default     = ""
+}
+
 data "aws_ssm_parameter" "al2023" {
   # AMI x86_64. Si cambias a una instancia Graviton (t4g), usa .../al2023-ami-kernel-default-arm64
   name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
@@ -91,9 +108,38 @@ resource "aws_eip" "api" {
 }
 
 locals {
-  # sslip.io resuelve 1-2-3-4.sslip.io -> 1.2.3.4, lo que permite un certificado
-  # Let's Encrypt sin comprar dominio. Reemplazar por tu dominio propio cuando lo tengas.
-  api_domain = "${replace(aws_eip.api.public_ip, ".", "-")}.sslip.io"
+  # sslip.io resuelve 1-2-3-4.sslip.io -> 1.2.3.4, lo que permite un certificado Let's Encrypt sin comprar dominio.
+  # Si se indica api_domain se usa ese en su lugar.
+  sslip_domain = "${replace(aws_eip.api.public_ip, ".", "-")}.sslip.io"
+  api_domain   = var.api_domain != "" ? var.api_domain : local.sslip_domain
+}
+
+# DNS en Route 53 (opcional). La zona debe existir: se crea sola al registrar el dominio en Route 53,
+# o la creas tú si el dominio está en otro registrador y delegas sus servidores de nombres a Route 53.
+data "aws_route53_zone" "this" {
+  count        = var.route53_zone_name != "" ? 1 : 0
+  name         = var.route53_zone_name
+  private_zone = false
+}
+
+resource "aws_route53_record" "api" {
+  count   = var.route53_zone_name != "" ? 1 : 0
+  zone_id = data.aws_route53_zone.this[0].zone_id
+  name    = var.api_domain
+  type    = "A"
+  ttl     = 300
+  records = [aws_eip.api.public_ip]
+
+  lifecycle {
+    precondition {
+      condition     = var.api_domain != ""
+      error_message = "Si indicas route53_zone_name también debes indicar api_domain."
+    }
+    precondition {
+      condition     = var.api_domain == var.route53_zone_name || endswith(var.api_domain, ".${var.route53_zone_name}")
+      error_message = "api_domain debe pertenecer a la zona route53_zone_name."
+    }
+  }
 }
 
 resource "aws_instance" "api" {
@@ -120,6 +166,13 @@ resource "aws_instance" "api" {
   tags = {
     Name = "pichanga-api"
   }
+
+  lifecycle {
+    # El script de arranque solo corre la primera vez. Si cambia (p. ej. al poner api_domain después), Terraform
+    # intentaría actualizar la instancia (puede implicar detenerla) sin efecto real. El dominio de Caddy de una
+    # instancia ya creada se cambia a mano: ver docs/despliegue-aws.md.
+    ignore_changes = [user_data]
+  }
 }
 
 resource "aws_eip_association" "api" {
@@ -137,5 +190,10 @@ output "api_url" {
 }
 
 output "deploy_command" {
-  value = "ADMIN_EMAIL=<tu-correo> CORS_ORIGINS=https://<tu-app>.amplifyapp.com ./infra/deploy.sh ec2-user@${aws_eip.api.public_ip}"
+  value = "ADMIN_EMAIL=<tu-correo> CORS_ORIGINS=https://<tu-front> ./infra/deploy.sh ec2-user@${aws_eip.api.public_ip}"
+}
+
+output "dns_record_needed" {
+  description = "Si no usas Route 53 con Terraform, crea este registro DNS donde esté tu dominio"
+  value       = var.api_domain != "" && var.route53_zone_name == "" ? "Registro A: ${var.api_domain} -> ${aws_eip.api.public_ip}" : "No hace falta: ${var.route53_zone_name != "" ? "Terraform crea el registro en Route 53" : "se usa sslip.io"}"
 }

@@ -38,7 +38,7 @@ function Scoreboard({ m, remaining }: { m: MatchView; remaining: number }) {
                 .filter((p) => p.teamId === t.id)
                 .map((p) => (
                   <li key={p.userId}>
-                    {p.alias} · {p.position}
+                    {p.alias}{p.position ? ` · ${p.position}` : ''}
                   </li>
                 ))}
             </ul>

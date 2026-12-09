@@ -3,11 +3,13 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, type FormEvent } from 'react';
+import { PushToggle } from '@/components/PushToggle';
 import { OrganizerAvatar } from '@/components/OrganizerAvatar';
+import { SportsPicker } from '@/components/SportsPicker';
 import { Badge, ErrorMsg, Field } from '@/components/ui';
 import { api, ApiError } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
-import { POSITIONS, type PlayerStats } from '@/lib/types';
+import type { PlayerStats, SportProfile } from '@/lib/types';
 
 export default function ProfilePage() {
   const { user, organizers, loading, updateProfile } = useAuth();
@@ -16,6 +18,10 @@ export default function ProfilePage() {
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
+  // null = sin tocar: se muestran los deportes guardados en la cuenta
+  const [pickedSports, setPickedSports] = useState<SportProfile[] | null>(null);
+  const sports: SportProfile[] = pickedSports ?? user?.sports ?? [];
+  const basket = sports.some((s) => s.sport === 'BASQUETBOL');
 
   useEffect(() => {
     if (!loading && !user) router.replace('/login');
@@ -32,7 +38,14 @@ export default function ProfilePage() {
     setError(null);
     setSaved(false);
     try {
-      await updateProfile({ alias: String(f.get('alias')), name: String(f.get('name')), position: String(f.get('position')) });
+      await updateProfile({
+        alias: String(f.get('alias')),
+        name: String(f.get('name')),
+        phone: String(f.get('phone') ?? ''),
+        // El administrador no juega: sin deportes no se envía el campo (la API exige al menos uno si se envía).
+        ...(sports.length > 0 && { sports }),
+      });
+      setPickedSports(null);
       setSaved(true);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Error de conexión');
@@ -73,32 +86,33 @@ export default function ProfilePage() {
         <Field label="Nombre completo (solo lo ve el organizador)" id="name">
           <input id="name" name="name" defaultValue={user.name} required minLength={2} maxLength={60} className="input" />
         </Field>
-        <Field label="Posición principal (básquetbol)" id="position">
-          <select id="position" name="position" defaultValue={user.position} className="input">
-            {POSITIONS.map((p) => (
-              <option key={p.value} value={p.value}>
-                {p.label}
-              </option>
-            ))}
-          </select>
+        <Field label="Celular (opcional)" id="phone">
+          <input id="phone" name="phone" type="tel" inputMode="tel" autoComplete="tel" maxLength={20} defaultValue={user.phone ?? ''} placeholder="987 654 321" className="input" />
+          <p className="mt-1 text-xs text-stone-600">
+            Solo lo ven los organizadores de los eventos en los que estés inscrito. Déjalo vacío para borrarlo.
+          </p>
         </Field>
+        <SportsPicker value={sports} onChange={setPickedSports} legend="Mis deportes" />
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
             <p className="label">Email</p>
             <p className="rounded-lg bg-stone-100 px-3 py-2 text-sm">{user.email}</p>
           </div>
-          <div>
-            <p className="label">Nivel</p>
-            <p className="rounded-lg bg-stone-100 px-3 py-2 text-sm">
-              {user.level.toFixed(2)} <span className="text-stone-500">· se ajusta con los votos de la comunidad</span>
-            </p>
-          </div>
+          {basket && (
+            <div>
+              <p className="label">Nivel de básquetbol</p>
+              <p className="rounded-lg bg-stone-100 px-3 py-2 text-sm">
+                {user.level.toFixed(2)} <span className="text-stone-500">· se ajusta con los votos de la comunidad</span>
+              </p>
+            </div>
+          )}
         </div>
         <button disabled={busy} className="btn-primary">
           {busy ? 'Guardando…' : 'Guardar cambios'}
         </button>
       </form>
 
+      <PushToggle />
       <section className="card" aria-labelledby="stats">
         <h2 id="stats" className="mb-2 font-semibold">
           Mis estadísticas

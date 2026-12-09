@@ -1,21 +1,127 @@
-import { Controller, Get, Injectable, Module, Query, UseGuards } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  ConflictException,
+  Controller,
+  Delete,
+  Get,
+  Injectable,
+  Logger,
+  Module,
+  NotFoundException,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import { InjectRepository, TypeOrmModule } from '@nestjs/typeorm';
-import { In, Repository } from 'typeorm';
-import { JwtAuthGuard } from '../auth/auth';
-import { Organizer, OrganizerMember, PichangaEvent, User } from '../domain/entities';
-import { EventStatus, OrganizerRole } from '../domain/enums';
+import { IsOptional, IsString, MaxLength } from 'class-validator';
+import { unlink } from 'fs/promises';
+import { DataSource, In, Repository } from 'typeorm';
+import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth';
+import { Organizer, OrganizerMember, PichangaEvent, PushSubscription, Reservation, User, UserSport } from '../domain/entities';
+import { ACTIVE_RESERVATION_STATUSES, EventStatus, OrganizerRole, ReservationStatus, UserRole } from '../domain/enums';
+import { EventsModule } from '../events/events.module';
+import { EventsService } from '../events/events.service';
+import { RealtimeService } from '../realtime/realtime';
+import { profilesView } from '../domain/sports';
 import { AdminGuard } from '../organizers/organizers.module';
 
 const PAGE_SIZE = 20;
-
+class SuspendDto {
+  @IsOptional() @IsString() @MaxLength(200) reason?: string;
+}
 @Injectable()
 export class AdminService {
+  private readonly logger = new Logger(AdminService.name);
   constructor(
     @InjectRepository(Organizer) private orgs: Repository<Organizer>,
     @InjectRepository(OrganizerMember) private members: Repository<OrganizerMember>,
     @InjectRepository(PichangaEvent) private events: Repository<PichangaEvent>,
     @InjectRepository(User) private users: Repository<User>,
+    private ds: DataSource,
+    private eventsSvc: EventsService,
+    private rt: RealtimeService,
   ) {}
+
+  // ---------- Gestión de cuentas ----------
+
+  /** Reglas comunes: existe, no es el admin ni uno mismo, y no está eliminada. */
+  private async target(adminId: string, userId: string) {
+    if (adminId === userId) throw new BadRequestException('No puedes hacer esto con tu propia cuenta');
+    const u = await this.users.findOne({ where: { id: userId } });
+    if (!u) throw new NotFoundException('Jugador no encontrado');
+    if (u.role === UserRole.ADMIN) throw new BadRequestException('No se puede suspender ni eliminar a un administrador');
+    if (u.deletedAt) throw new BadRequestException('Esta cuenta ya fue eliminada');
+    return u;
+  }
+
+  /** Suspende: no puede entrar y sus sesiones abiertas dejan de valer. Sus inscripciones no se tocan. */
+  async suspend(adminId: string, userId: string, reason?: string) {
+    await this.target(adminId, userId);
+    await this.users.update(userId, { active: false, suspensionReason: reason?.trim() || null });
+    return { ok: true };
+  }
+
+  async reactivate(adminId: string, userId: string) {
+    await this.target(adminId, userId);
+    await this.users.update(userId, { active: true, suspensionReason: null });
+    return { ok: true };
+  }
+
+  /**
+   * Elimina la cuenta ANONIMIZÁNDOLA (mismo efecto que infra/datos-personales/cancelar.sql): las inscripciones y
+   * resultados de partidos pasados se conservan sin datos personales. Además cancela sus inscripciones vivas en
+   * pichangas que aún no empiezan, para liberar el cupo. No se puede deshacer.
+   */
+  async remove(adminId: string, userId: string) {
+    await this.target(adminId, userId);
+    const owned = await this.members.find({ where: { userId, role: OrganizerRole.OWNER } });
+    if (owned.length) {
+      const names = (await this.orgs.find({ where: { id: In(owned.map((m) => m.organizerId)) } })).map((o) => o.name);
+      throw new ConflictException(`Es dueño de: ${names.join(', ')}. Antes de eliminar la cuenta hay que pasar ese organizador a otro dueño`);
+    }
+    const { files, freedEvents } = await this.ds.transaction(async (m) => {
+      const short = userId.replace(/-/g, '').slice(0, 8);
+      await m.update(User, userId, {
+        name: 'Usuario eliminado',
+        email: `eliminado+${userId}@invalid.local`,
+        alias: `eliminado_${short}`,
+        phone: null,
+        passwordHash: '!',
+        googleSub: null,
+        privacyConsentAt: null,
+        privacyPolicyVersion: null,
+        active: false,
+        suspensionReason: null,
+        deletedAt: new Date(),
+      });
+      await m.delete(UserSport, { userId });
+      await m.delete(OrganizerMember, { userId });
+      await m.delete(PushSubscription, { userId });
+      const rows = await m.find(Reservation, { where: { userId }, relations: { event: true } });
+      const files = rows.map((r) => r.proofPath).filter((p): p is string => !!p);
+      const freedEvents = new Set<string>();
+      for (const r of rows) {
+        const live = [...ACTIVE_RESERVATION_STATUSES, ReservationStatus.LISTA_ESPERA].includes(r.status);
+        const cancel = live && r.event.status === EventStatus.ABIERTO;
+        if (cancel && ACTIVE_RESERVATION_STATUSES.includes(r.status)) freedEvents.add(r.eventId);
+        await m.update(Reservation, r.id, {
+          proofPath: null,
+          ...(cancel && { status: ReservationStatus.CANCELADO, expiresAt: null }),
+        });
+      }
+      return { files, freedEvents: [...freedEvents] };
+    });
+    // Después del COMMIT: borrar comprobantes del disco y repartir los cupos liberados.
+    for (const f of files) await unlink(f).catch((e) => this.logger.warn(`No se pudo borrar ${f}: ${(e as Error).message}`));
+    for (const eventId of freedEvents) {
+      await this.eventsSvc.promoteWaitlist(eventId);
+      this.rt.emit(eventId, 'reservations');
+    }
+    return { ok: true, deletedFiles: files.length, freedSpots: freedEvents.length };
+  }
 
   async organizers() {
     const orgs = await this.orgs.find({ order: { name: 'ASC' } });
@@ -55,7 +161,7 @@ export class AdminService {
 
   /** Lista paginada de usuarios con búsqueda por alias, nombre o email. */
   async players(q: string, page: number) {
-    const qb = this.users.createQueryBuilder('u').orderBy('u.createdAt', 'DESC');
+    const qb = this.users.createQueryBuilder('u').leftJoinAndSelect('u.sportProfiles', 'sp').orderBy('u.createdAt', 'DESC');
     const term = q.trim().toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`);
     if (term) {
       qb.where(
@@ -80,8 +186,12 @@ export class AdminService {
         alias: u.alias,
         name: u.name,
         email: u.email,
+        phone: u.phone,
         role: u.role,
-        position: u.position,
+        active: u.active,
+        suspensionReason: u.suspensionReason,
+        deletedAt: u.deletedAt,
+        sports: profilesView(u),
         level: u.level,
         createdAt: u.createdAt,
         organizers: memberships
@@ -104,10 +214,19 @@ export class AdminController {
   @Get('users') players(@Query('q') q = '', @Query('page') page = '1') {
     return this.svc.players(q, Math.max(1, parseInt(page, 10) || 1));
   }
+  @Post('users/:id/suspend') suspend(@CurrentUser() a: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: SuspendDto) {
+    return this.svc.suspend(a.id, id, dto.reason);
+  }
+  @Post('users/:id/reactivate') reactivate(@CurrentUser() a: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.svc.reactivate(a.id, id);
+  }
+  @Delete('users/:id') remove(@CurrentUser() a: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.svc.remove(a.id, id);
+  }
 }
 
 @Module({
-  imports: [TypeOrmModule.forFeature([Organizer, OrganizerMember, PichangaEvent, User])],
+  imports: [TypeOrmModule.forFeature([Organizer, OrganizerMember, PichangaEvent, User]), EventsModule],
   providers: [AdminService, AdminGuard],
   controllers: [AdminController],
 })

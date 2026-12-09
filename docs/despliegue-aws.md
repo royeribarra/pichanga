@@ -3,11 +3,15 @@
 Guía para publicar Pichanga: **front en Amplify** y **API + base de datos en una EC2 con 2 contenedores** (sin RDS).
 
 ```
-Navegador ──► Amplify (Next.js)
+Navegador ──► app.tudominio.com ──► Amplify (Next.js)
      │
-     └─ HTTPS ─► Caddy (servicio del host EC2, :443, certificado automático)
-                     └─► api (contenedor, 127.0.0.1:3001) ──► db (contenedor postgres, red interna)
+     └─ HTTPS ─► api.tudominio.com ──► Caddy (servicio del host EC2, :443, certificado automático)
+                                          └─► api (contenedor, 127.0.0.1:3001) ──► db (contenedor postgres, red interna)
+
+DNS: Route 53 (dominio y registros)
 ```
+
+Sin dominio propio la API usa `<ip-con-guiones>.sslip.io` y el front la URL `*.amplifyapp.com`. Ver "Dominio propio con Route 53" más abajo.
 
 Caddy corre en el host y no como contenedor para mantener exactamente 2 contenedores. Es necesario porque el front en Amplify es HTTPS y el navegador bloquea llamadas a una API en HTTP.
 
@@ -17,7 +21,7 @@ Caddy corre en el host y no como contenedor para mantener exactamente 2 contened
 |---|---|
 | Imágenes Docker de API y DB | Construidas y ejecutadas en local |
 | Simulación del servidor (mismo `docker-compose.yml`, `.env` generado como lo hace `deploy.sh`, stack aparte) | OK: salud, login del admin con la contraseña generada, CORS solo para el origen configurado, la DB no publica puertos |
-| `infra/backup.sh` y restauración del backup | OK: se genera el `.sql.gz` y se restaura en una base vacía (12 tablas, con el admin) |
+| `infra/backup.sh` y restauración del backup | OK: se genera el `.sql.gz` y se restaura en una base vacía (12 tablas, con el admin, al momento de verificar; hoy son 14 con `user_sports` y `push_subscriptions`) |
 | `infra/deploy.sh` | Corregido: copiaba `apps/api` como `api/` y `docker compose` no lo habría encontrado. Verificada la copia con `rsync`; **no ejecutado contra una EC2 real** |
 | Terraform (`infra/terraform`) | `terraform fmt` y `terraform validate` OK; plantilla de arranque renderizada correctamente. **No se ha hecho `plan` ni `apply`** (requiere credenciales de AWS) |
 | Caddy + certificado | **Sin probar** (solo ocurre en la EC2 real) |
@@ -71,6 +75,8 @@ terraform plan  -var key_name=<tu-keypair> -var ssh_cidr=<tu-ip>/32     # revisa
 terraform apply -var key_name=<tu-keypair> -var ssh_cidr=<tu-ip>/32
 ```
 
+Con dominio propio ya comprado, añade `-var api_domain=api.tudominio.com -var route53_zone_name=tudominio.com` (ver sección "Dominio propio con Route 53").
+
 Crea: una EC2 (`t3.small`, disco cifrado de 30 GB, IMDSv2), un Security Group (80 y 443 abiertos; 22 solo desde tu IP) y una IP elástica. Al terminar muestra `public_ip` y `api_url` (`https://<ip-con-guiones>.sslip.io`). **Anota `api_url`.**
 
 Espera unos **3 a 5 minutos**: el script de arranque instala Docker, Docker Compose y Caddy. Puedes comprobarlo con `ssh -i <llave>.pem ec2-user@<IP> 'docker --version && systemctl is-active caddy'`.
@@ -82,6 +88,8 @@ Espera unos **3 a 5 minutos**: el script de arranque instala Docker, Docker Comp
 3. En *Environment variables* define (ver tabla de la sección 5):
    - `AMPLIFY_MONOREPO_APP_ROOT` = `apps/web`
    - `NEXT_PUBLIC_API_URL` = el `api_url` del paso 1
+   - `NEXT_PUBLIC_GOOGLE_CLIENT_ID` (ver "Inicio de sesión con Google")
+   - los datos legales `NEXT_PUBLIC_LEGAL_NAME`, `NEXT_PUBLIC_LEGAL_ID`, `NEXT_PUBLIC_LEGAL_ADDRESS` y `NEXT_PUBLIC_PRIVACY_EMAIL`
    - las redes sociales (`NEXT_PUBLIC_WHATSAPP_URL` **tiene un número de ejemplo, cámbialo**)
 4. Despliega. Si el build falla por la versión de Next, ver el plan B (sección 2).
 5. **Anota la URL de Amplify**, p. ej. `https://main.d1abc2def.amplifyapp.com`.
@@ -89,14 +97,16 @@ Espera unos **3 a 5 minutos**: el script de arranque instala Docker, Docker Comp
 ### Paso 3. API y base de datos
 
 ```bash
-ADMIN_EMAIL=tu@correo.com \
+ADMIN_EMAIL=royeribarrao@gmail.com \
 CORS_ORIGINS=https://main.d1abc2def.amplifyapp.com \
+GOOGLE_CLIENT_ID=932357654283-ne38bt3m23br5bh1h0co3npom3gd766h.apps.googleusercontent.com \
 ./infra/deploy.sh ec2-user@<IP> ~/.ssh/<llave>.pem
 ```
-
-- Sin barra final en la URL de Amplify. Varios orígenes se separan con coma.
-- La primera vez genera `~/pichanga/.env` en el servidor con `DB_PASSWORD`, `JWT_SECRET` y `ADMIN_PASSWORD` aleatorios. **Nunca se sobrescribe.**
+- Sin barra final en la URL de Amplify. Varios orígenes se separan con coma. Cuando tengas el dominio, vuelve a correrlo con `CORS_ORIGINS=https://main.xxxx.amplifyapp.com,https://armatupichanga.com,https://www.armatupichanga.com`.
+- Sube `apps/api`, `docker-compose.yml`, `infra/backup.sh` e `infra/datos-personales/` (scripts ARCO) a `~/pichanga`.
+- La primera vez genera `~/pichanga/.env` en el servidor con `DB_PASSWORD`, `JWT_SECRET` y `ADMIN_PASSWORD` aleatorios. **Nunca se sobrescribe.** En despliegues siguientes, si pasas `CORS_ORIGINS` o `GOOGLE_CLIENT_ID`, los actualiza.
 - Construye las imágenes en la EC2 (tarda unos minutos) y levanta `api` + `db`.
+- Si faltan las claves VAPID (primer despliegue, o un servidor anterior a las notificaciones), las genera, las agrega al `.env` con `VAPID_SUBJECT=mailto:<ADMIN_EMAIL>` y reinicia `api`.
 - Instala el backup diario (cron 03:00).
 
 ### Paso 4. Verificar
@@ -110,7 +120,100 @@ Abre la URL de Amplify, inicia sesión como admin (`ADMIN_EMAIL` + esa contrase�
 
 ### Paso 5. Datos iniciales
 
-No ejecutes el seed en producción (se niega a hacerlo salvo `SEED_ALLOW_REMOTE=1`). Los organizadores reales se crean desde `/admin` (directamente, indicando el email del dueño, o aprobando solicitudes).
+Los organizadores reales se crean desde `/admin` (directamente, indicando el email del dueño, o aprobando solicitudes).
+
+**Datos de prueba en producción (opcional, antes de abrir al público).** El seed se niega a correr contra una API remota salvo con `SEED_ALLOW_REMOTE=1`. Desde tu equipo:
+
+```bash
+SEED_ALLOW_REMOTE=1 \
+API_URL=https://api.armatupichanga.com \
+ADMIN_EMAIL=royeribarrao@gmail.com \
+ADMIN_PASSWORD='<ADMIN_PASSWORD del .env del servidor, o tu contraseña si ya la cambiaste>' \
+node scripts/seed.mjs
+```
+
+Crea lo mismo que en local: 2 organizadores (Proplay y Chifafest), 2 hosts y 17 jugadores (`*@pichanga.test`), pichangas en todos los estados y una agenda de 2 semanas (unas 24 pichangas, para ver la paginación). Es idempotente: si lo vuelves a correr no duplica nada y agrega los días de agenda que falten.
+
+**Antes de abrir al público, quita los datos de prueba**: todas esas cuentas tienen la contraseña `Pichanga123!`, que está publicada en este repositorio, y sus pichangas aparecerían en la portada.
+
+1. `/admin > Organizadores`: desactiva Proplay, Chifafest y "Hoops Lima" (si lo aprobaste) marcando **cancelar sus pichangas**.
+2. Borra las pichangas y las cuentas de prueba en el servidor:
+
+```bash
+cd ~/pichanga
+docker compose exec -T db psql -U pichanga -d pichanga -v ON_ERROR_STOP=1 <<'SQL'
+BEGIN;
+CREATE TEMP TABLE prueba ON COMMIT DROP AS SELECT id FROM users WHERE email LIKE '%@pichanga.test';
+CREATE TEMP TABLE orgs_prueba ON COMMIT DROP AS SELECT id FROM organizers WHERE name IN ('Proplay', 'Chifafest', 'Hoops Lima');
+-- Pichangas de los organizadores de prueba o creadas por cuentas de prueba (borra en cascada reservas, equipos y partidos)
+DELETE FROM events WHERE "organizerId" IN (SELECT id FROM orgs_prueba) OR "hostId" IN (SELECT id FROM prueba);
+DELETE FROM organizers WHERE id IN (SELECT id FROM orgs_prueba);
+DELETE FROM organizer_requests WHERE name = 'Hoops Lima' OR "requesterId" IN (SELECT id FROM prueba);
+-- Lo que quede de esas cuentas en pichangas reales
+DELETE FROM organizer_members WHERE "userId" IN (SELECT id FROM prueba);
+DELETE FROM reservations WHERE "userId" IN (SELECT id FROM prueba);
+DELETE FROM team_members WHERE "userId" IN (SELECT id FROM prueba);
+DELETE FROM match_players WHERE "userId" IN (SELECT id FROM prueba);
+DELETE FROM mvp_votes WHERE "voterId" IN (SELECT id FROM prueba) OR "candidateId" IN (SELECT id FROM prueba);
+DELETE FROM level_feedback WHERE "voterId" IN (SELECT id FROM prueba) OR "targetId" IN (SELECT id FROM prueba);
+DELETE FROM users WHERE id IN (SELECT id FROM prueba);
+COMMIT;
+SQL
+docker compose exec -T api sh -c 'ls /data/uploads | wc -l'   # los comprobantes de prueba quedan huérfanos; ver nota
+```
+
+Los comprobantes y el logo de prueba quedan como archivos sueltos en el volumen `uploads`. Si en producción solo hubo datos de prueba, puedes vaciarlo: `docker compose exec -T api sh -c 'rm -f /data/uploads/*'`. **No lo hagas si ya hay usuarios reales.**
+
+### Inicio de sesión con Google
+
+Opcional: sin estas variables el botón no aparece y solo se entra con correo y contraseña.
+
+1. En [Google Cloud Console](https://console.cloud.google.com/) crea un proyecto (por ejemplo, "Pichanga").
+2. *APIs y servicios > Pantalla de consentimiento de OAuth* (en la consola nueva, *Google Auth Platform*): tipo **Externo**, nombre de la app, correo de soporte, logo opcional, y los enlaces a la página principal y a `/privacidad`. Solo se usan los permisos básicos (`openid`, `email`, `profile`), que no requieren la revisión de Google.
+3. **Publica la app** (estado "En producción"). Mientras esté "En prueba" solo pueden entrar los usuarios de prueba que agregues.
+4. *Credenciales > Crear credenciales > ID de cliente de OAuth*, tipo **Aplicación web**. En *Orígenes autorizados de JavaScript* agrega cada URL del front, sin barra final: `http://localhost:3001` (y `http://localhost`) para desarrollo, la URL `https://…amplifyapp.com` y tu dominio (`https://armatupichanga.com`, `https://www.armatupichanga.com` o el subdominio que uses). No hacen falta URIs de redirección.
+5. Copia el ID de cliente (`….apps.googleusercontent.com`; **no es secreto**) en dos lugares: `GOOGLE_CLIENT_ID` en el `.env` del servidor (y `docker compose up -d api`), y `NEXT_PUBLIC_GOOGLE_CLIENT_ID` en Amplify (y vuelve a desplegar el front).
+
+Si el botón muestra un error de origen no permitido, falta ese origen en el paso 4 (los cambios pueden tardar unos minutos).
+
+### Dominio propio con Route 53
+
+Recomendado: `app.tudominio.com` para el front (Amplify) y `api.tudominio.com` para la API (EC2). Dos subdominios, sin cookies compartidas: la sesión va en `localStorage` y las llamadas son entre orígenes, por eso la API debe permitir el origen del front en `CORS_ORIGINS`.
+
+**1. Comprar el dominio.** Consola de Route 53 > *Registered domains* > *Register domains*. La zona alojada se crea sola. Después llega un correo para **verificar el contacto**: si no lo confirmas en el plazo que indica, el dominio puede suspenderse. El precio depende de la extensión y de si es "premium"; se ve en la consola antes de pagar.
+
+- **`.pe` y `.com.pe` no se pueden registrar en Route 53** (no están en [su lista](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/registrar-tld-list.html)). Si quieres uno, cómpralo en un registrador peruano y usa Route 53 solo como DNS: crea una zona alojada con el mismo nombre y copia sus 4 servidores de nombres (NS) en el panel del registrador. También puedes crear los registros directamente en el registrador sin usar Route 53.
+- Terraform no compra dominios: eso se hace una vez, a mano.
+
+**2. La API.** Con la zona ya existente:
+
+```bash
+terraform apply -var key_name=<keypair> -var ssh_cidr=<tu-ip>/32 \
+  -var api_domain=api.tudominio.com -var route53_zone_name=tudominio.com
+```
+
+Crea el registro A `api.tudominio.com` → IP elástica y configura Caddy con ese nombre. Caddy pide el certificado cuando el DNS ya resuelve; si arrancó antes, reintenta solo (`journalctl -u caddy -f`). Si el DNS no está en Route 53, omite `route53_zone_name` y crea tú el registro A que muestra la salida `dns_record_needed`.
+
+**3. El front.** En Amplify: *Hosting* > *Custom domains* > *Add domain*, elige tu dominio y el subdominio `app` (Amplify crea los registros solo si el dominio está en Route 53 de la misma cuenta). Espera a que el certificado quede verificado.
+
+**4. Conectar los dos.**
+- Amplify > variable `NEXT_PUBLIC_API_URL` = `https://api.tudominio.com`, y **vuelve a desplegar** (se lee al compilar).
+- `CORS_ORIGINS=https://app.tudominio.com ./infra/deploy.sh …` (puedes dejar también la URL `*.amplifyapp.com` separada por coma mientras pruebas).
+
+**Si ya desplegaste con sslip.io y luego compras el dominio**: la instancia no se recrea, así que el Caddyfile se cambia a mano:
+
+```bash
+ssh -i <llave>.pem ec2-user@<IP>
+sudo tee /etc/caddy/Caddyfile >/dev/null <<'EOF'
+api.tudominio.com {
+  encode gzip
+  reverse_proxy 127.0.0.1:3001
+}
+EOF
+sudo systemctl reload caddy && journalctl -u caddy -n 20 --no-pager
+```
+
+y luego repite el punto 4. `terraform apply` con `api_domain` crea el registro DNS pero **no reescribe** el Caddyfile de una instancia ya creada (el arranque solo se ejecuta la primera vez), y a propósito no toca la instancia (`ignore_changes = [user_data]`), así que no hay reinicios.
 
 ## 5. Variables de entorno
 
@@ -122,9 +225,11 @@ No ejecutes el seed en producción (se niega a hacerlo salvo `SEED_ALLOW_REMOTE=
 | `DB_PASSWORD` | Contraseña de Postgres. Generada |
 | `JWT_SECRET` | Firma de sesiones. Generada. Cambiarla cierra todas las sesiones |
 | `CORS_ORIGINS` | Orígenes permitidos, separados por coma. Debe incluir la URL de Amplify |
-| `ADMIN_EMAIL` | Email del administrador. La API lo crea al arrancar |
+| `ADMIN_EMAIL` | Email del **único** administrador (`royeribarrao@gmail.com`). La API lo crea al arrancar; si ya existe, le da el rol. Cualquier otra cuenta con rol de admin pasa a usuario común. Como es una cuenta de Gmail, también puede entrar con Google: **activa la verificación en dos pasos** en esa cuenta de Google |
 | `ADMIN_PASSWORD` | Contraseña inicial del admin (mín. 8). Solo se usa si el usuario no existe |
 | `DB_SYNCHRONIZE` | `true` por defecto: crea/ajusta tablas al arrancar. Ver riesgos |
+| `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` | Claves de notificaciones push. `deploy.sh` las genera cuando faltan. **No las cambies**: todas las suscripciones dejarían de funcionar. Sin ellas, la API arranca y las notificaciones quedan desactivadas |
+| `GOOGLE_CLIENT_ID` | ID de cliente OAuth de Google (ver "Inicio de sesión con Google"). `deploy.sh` lo escribe si se lo pasas. Sin él, `POST /auth/google` responde 503 |
 | `API_HOST_PORT` | Solo local: puerto publicado en el host (por defecto 3001) |
 
 ### Front (Amplify > Environment variables, se leen al compilar)
@@ -135,6 +240,9 @@ No ejecutes el seed en producción (se niega a hacerlo salvo `SEED_ALLOW_REMOTE=
 | `NEXT_PUBLIC_API_URL` | URL https de la API. Si cambia hay que volver a desplegar |
 | `NEXT_PUBLIC_TIKTOK_URL`, `NEXT_PUBLIC_INSTAGRAM_URL`, `NEXT_PUBLIC_FACEBOOK_URL` | Enlaces del footer. Por defecto son de ejemplo |
 | `NEXT_PUBLIC_WHATSAPP_URL` | `https://wa.me/51…`. **Por defecto es un número de ejemplo** |
+| `NEXT_PUBLIC_LEGAL_NAME`, `NEXT_PUBLIC_LEGAL_ID`, `NEXT_PUBLIC_LEGAL_ADDRESS` | Responsable del tratamiento en `/privacidad` (nombre, RUC o DNI, domicilio). Si faltan, la política los muestra como pendientes |
+| `NEXT_PUBLIC_GOOGLE_CLIENT_ID` | Mismo valor que `GOOGLE_CLIENT_ID`. Sin él no se muestra el botón de Google |
+| `NEXT_PUBLIC_PRIVACY_EMAIL` | Correo para solicitudes de datos personales (ARCO) |
 
 ## 6. Operación
 
@@ -183,17 +291,23 @@ Detalle en `docs/arquitectura.md#limitaciones-conocidas`. Los más importantes p
 4. **Una sola instancia**: la API guarda en memoria las salas de tiempo real y corre el cron de expiración; no se puede escalar a varias réplicas sin cambios.
 5. **El token de sesión vive en `localStorage`** (expuesto si hubiese una vulnerabilidad XSS).
 6. **No hay pruebas automatizadas** en el repositorio.
-7. **No hay notificaciones** (correo/WhatsApp): el jugador solo ve los cambios de estado dentro de la app.
+7. **No hay correo ni WhatsApp.** Las notificaciones son push, opcionales y por dispositivo; quien no las activa solo ve los cambios dentro de la app.
+8. **Las pichangas no se finalizan solas**: si el host no las cierra quedan abiertas (se muestran como TERMINÓ).
 
 ## 9. Lista de comprobación del día del despliegue
 
 - [ ] `aws sts get-caller-identity` devuelve tu cuenta correcta
 - [ ] Key pair creado en la misma región; `.pem` con permisos `chmod 400`
 - [ ] `terraform plan` revisado antes del `apply`
+- [ ] Si usas dominio propio: comprado, correo de contacto verificado y zona alojada creada
 - [ ] `api_url` anotado; esperados 3 a 5 min tras el apply
 - [ ] Amplify con `AMPLIFY_MONOREPO_APP_ROOT`, `NEXT_PUBLIC_API_URL` y enlaces de redes reales
-- [ ] `deploy.sh` ejecutado con `ADMIN_EMAIL` y `CORS_ORIGINS`
+- [ ] Variables `NEXT_PUBLIC_LEGAL_*` y `NEXT_PUBLIC_PRIVACY_EMAIL` completas; banco de datos inscrito en el RNPD (ver `docs/cumplimiento-datos-personales.md`)
+- [ ] Google: app publicada, orígenes autorizados (Amplify y dominio) y el ID de cliente en `GOOGLE_CLIENT_ID` y `NEXT_PUBLIC_GOOGLE_CLIENT_ID`
+- [ ] `deploy.sh` ejecutado con `ADMIN_EMAIL`, `CORS_ORIGINS` (URL de Amplify y dominio) y `GOOGLE_CLIENT_ID`
 - [ ] `/api/health` OK y login del admin OK
+- [ ] `GET /api/push/config` devuelve `enabled: true`; activar notificaciones en el perfil desde un celular (en iPhone, primero instalar la app en la pantalla de inicio)
 - [ ] Contraseña del admin guardada en un gestor (está en el `.env` del servidor)
 - [ ] Snapshots de EBS programados
-- [ ] Probado un flujo completo: registrar jugador > crear organizador > crear pichanga > inscribirse > subir comprobante > confirmar
+- [ ] Probado un flujo completo: registrar jugador (con correo y con Google) > crear organizador > crear pichanga > inscribirse > subir comprobante > confirmar desde "Comprobantes por revisar"
+- [ ] Si sembraste datos de prueba: borrarlos antes de abrir al público (paso 5)

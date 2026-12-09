@@ -34,13 +34,47 @@ export class User {
   @Column() name: string;
   /** Apodo público en cancha (único, sin distinguir mayúsculas). Nullable solo por datos previos; se rellena al arrancar. */
   @Column({ type: 'varchar', nullable: true, unique: true }) alias: string;
+  /** Celular opcional (formato internacional). Privado: solo lo ven el propio usuario, los organizadores de los eventos donde está inscrito y el admin. */
+  @Column({ type: 'varchar', length: 16, nullable: true }) phone: string | null;
+  /** Cuándo y con qué versión de la política de privacidad dio su consentimiento (prueba de consentimiento). */
+  @Column({ type: 'timestamptz', nullable: true }) privacyConsentAt: Date | null;
+  @Column({ type: 'varchar', length: 16, nullable: true }) privacyPolicyVersion: string | null;
+  /** bcrypt. Las cuentas creadas con Google guardan '!' (no es un hash válido: no se puede entrar con contraseña). */
   @Column({ select: false }) passwordHash: string;
+  /** `sub` de la cuenta de Google vinculada (inicio de sesión con Google). Privado: no se expone en la API. */
+  @Column({ type: 'varchar', length: 255, nullable: true, unique: true, select: false }) googleSub: string | null;
   @Column({ type: 'enum', enum: UserRole, default: UserRole.USER }) role: UserRole;
+  /** false = suspendida por el admin (o eliminada): no puede entrar y sus sesiones abiertas dejan de valer. */
+  @Column({ default: true }) active: boolean;
+  /** Motivo de la suspensión (solo lo ve el admin). */
+  @Column({ type: 'varchar', length: 200, nullable: true }) suspensionReason: string | null;
+  /** Fecha de eliminación: la cuenta quedó anonimizada (no se puede deshacer). */
+  @Column({ type: 'timestamptz', nullable: true }) deletedAt: Date | null;
+  /**
+   * @deprecated Reemplazado por `sportProfiles` (tabla user_sports). Se conserva solo para el relleno inicial de
+   * esa tabla; no se lee ni se escribe en ningún otro sitio. Se elimina en un cambio posterior.
+   */
+  @Column({ type: 'enum', enum: Sport, array: true, default: [Sport.BASQUETBOL] }) sports: Sport[];
+  /** @deprecated Reemplazado por `user_sports.position`. Mismo motivo que `sports`. */
   @Column({ type: 'enum', enum: Position, default: Position.SF }) position: Position;
+  /** Deportes que juega y la posición (opcional) en cada uno. */
+  @OneToMany(() => UserSport, (s) => s.user, { eager: true }) sportProfiles: UserSport[];
   /** Nivel 1.0 – 5.0 (autoevaluado, luego calibrado por la comunidad). */
   @Column({ type: 'numeric', precision: 3, scale: 2, default: 3, transformer: numeric })
   level: number;
   @CreateDateColumn() createdAt: Date;
+}
+
+/** Tabla pivot jugador-deporte: una fila por (usuario, deporte) con la posición opcional en ese deporte. */
+@Entity('user_sports')
+@Unique(['userId', 'sport'])
+export class UserSport {
+  @PrimaryGeneratedColumn('uuid') id: string;
+  @ManyToOne(() => User, (u) => u.sportProfiles, { onDelete: 'CASCADE' }) user: User;
+  @Index() @Column({ type: 'uuid' }) userId: string;
+  @Column({ type: 'enum', enum: Sport }) sport: Sport;
+  /** Posición en ese deporte; null = sin definir. Los valores válidos dependen del deporte (ver domain/sports.ts). */
+  @Column({ type: 'varchar', length: 8, nullable: true }) position: string | null;
 }
 
 /** Marca/entidad que organiza pichangas (p. ej. "Proplay", "Chifafest"). */
@@ -49,6 +83,8 @@ export class Organizer {
   @PrimaryGeneratedColumn('uuid') id: string;
   @Column({ unique: true }) name: string;
   @Column({ type: 'text', nullable: true }) description: string | null;
+  /** Número de contacto que el organizador decide publicar (WhatsApp o llamada). Lo ven los usuarios con sesión. */
+  @Column({ type: 'varchar', length: 16, nullable: true }) contactPhone: string | null;
   /** false = no puede crear pichangas nuevas ni aparece en el listado público. */
   @Column({ default: true }) active: boolean;
   @Column({ type: 'text', nullable: true }) deactivationReason: string | null;
@@ -109,6 +145,8 @@ export class PichangaEvent {
   @Column({ type: 'text' }) paymentInfo: string;
   @Column({ type: 'int', default: 15 }) paymentWindowMin: number;
   @Column({ type: 'enum', enum: TieBreak, default: TieBreak.MUERTE_SUBITA }) tieBreak: TieBreak;
+  /** La lista la arma el organizador a mano; los jugadores solo la consultan (sin inscripción ni pagos en la app). */
+  @Column({ default: false }) hostManaged: boolean;
   @Column({ type: 'enum', enum: EventStatus, default: EventStatus.ABIERTO }) status: EventStatus;
   /** Enlace de la transmisión en vivo (TikTok, etc.). Si falta se usa el de la plataforma. */
   @Column({ type: 'varchar', nullable: true }) streamUrl: string | null;
@@ -124,8 +162,13 @@ export class Reservation {
   @PrimaryGeneratedColumn('uuid') id: string;
   @ManyToOne(() => PichangaEvent, { onDelete: 'CASCADE' }) event: PichangaEvent;
   @Index() @Column() eventId: string;
-  @ManyToOne(() => User, { eager: true }) user: User;
-  @Column() userId: string;
+  /** null = participante sin cuenta, anotado por el organizador solo con un nombre (ver guestName). */
+  @ManyToOne(() => User, { eager: true, nullable: true }) user: User | null;
+  @Column({ type: 'uuid', nullable: true }) userId: string | null;
+  /** Nombre público del participante sin cuenta. */
+  @Column({ type: 'varchar', length: 60, nullable: true }) guestName: string | null;
+  /** El organizador cobra por fuera y marca aquí quién ya pagó (se muestra como 🪙 en la lista pública). */
+  @Column({ default: false }) paid: boolean;
   @Column({ type: 'enum', enum: ReservationStatus, default: ReservationStatus.PENDIENTE_PAGO })
   status: ReservationStatus;
   @Column({ type: 'varchar', nullable: true }) proofPath: string | null;
@@ -219,8 +262,21 @@ export class LevelFeedback {
   @Column({ type: 'enum', enum: LevelVerdict }) verdict: LevelVerdict;
 }
 
+/** Suscripción de un navegador/dispositivo a notificaciones push. Un usuario puede tener varias. */
+@Entity('push_subscriptions')
+export class PushSubscription {
+  @PrimaryGeneratedColumn('uuid') id: string;
+  @ManyToOne(() => User, { onDelete: 'CASCADE' }) user: User;
+  @Index() @Column() userId: string;
+  /** URL única que da el servicio push del navegador; identifica al dispositivo. */
+  @Column({ type: 'text', unique: true }) endpoint: string;
+  @Column({ type: 'text' }) p256dh: string;
+  @Column({ type: 'text' }) auth: string;
+  @CreateDateColumn() createdAt: Date;
+}
 export const ALL_ENTITIES = [
   User,
+  UserSport,
   Organizer,
   OrganizerMember,
   OrganizerRequest,
@@ -232,4 +288,5 @@ export const ALL_ENTITIES = [
   MatchPlayer,
   MvpVote,
   LevelFeedback,
+  PushSubscription,
 ];

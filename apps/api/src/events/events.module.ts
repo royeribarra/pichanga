@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Module,
   Param,
@@ -25,7 +26,19 @@ import { AuthUser, CurrentUser, JwtAuthGuard, OptionalJwtGuard } from '../auth/a
 import { OrganizerMember, PichangaEvent, Reservation } from '../domain/entities';
 import { EventStatus, Sport } from '../domain/enums';
 import { isUUID } from 'class-validator';
-import { AddPlayerDto, CancelEventDto, CheckinDto, CreateEventDto, LocationDto, StreamDto } from './events.dto';
+import {
+  AddPlayerDto,
+  CancelEventDto,
+  CheckinDto,
+  CopyParticipantsDto,
+  CreateEventDto,
+  GuestsDto,
+  LocationDto,
+  ParticipantDto,
+  SeriesDto,
+  StreamDto,
+} from './events.dto';
+import { ParticipantsService } from './participants.service';
 import { EventsService } from './events.service';
 
 export const UPLOADS_DIR = resolve(process.env.UPLOADS_DIR ?? './uploads');
@@ -39,18 +52,100 @@ const IMAGE_EXT: Record<string, string> = {
 
 @Controller()
 export class EventsController {
-  constructor(private svc: EventsService) {}
+  constructor(
+    private svc: EventsService,
+    private participants: ParticipantsService,
+  ) {}
 
-  @Get('events') list(@Query('sport') sport?: string, @Query('organizerId') organizerId?: string) {
+  @UseGuards(OptionalJwtGuard)
+  @Get('events')
+  list(
+    @CurrentUser() u: AuthUser | null,
+    @Query('sport') sport?: string,
+    @Query('organizerId') organizerId?: string,
+    @Query('when') when?: string,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+  ) {
     if (sport && !Object.values(Sport).includes(sport as Sport)) throw new BadRequestException('Deporte inválido');
     if (organizerId && !isUUID(organizerId)) throw new BadRequestException('organizerId inválido');
-    return this.svc.list({ sport: sport as Sport | undefined, organizerId });
+    if (when && !['upcoming', 'past', 'all'].includes(when)) throw new BadRequestException('when debe ser upcoming, past o all');
+    for (const [k, v] of [['from', from], ['to', to]] as const) {
+      if (v && (!/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(Date.parse(`${v}T00:00:00Z`)))) {
+        throw new BadRequestException(`${k} debe ser una fecha AAAA-MM-DD`);
+      }
+    }
+    if (from && to && from > to) throw new BadRequestException('La fecha "desde" no puede ser posterior a "hasta"');
+    const p = page === undefined ? undefined : Number(page);
+    const size = pageSize === undefined ? undefined : Number(pageSize);
+    if (p !== undefined && (!Number.isInteger(p) || p < 1)) throw new BadRequestException('page debe ser un entero desde 1');
+    if (size !== undefined && (!Number.isInteger(size) || size < 1 || size > 50)) throw new BadRequestException('pageSize debe estar entre 1 y 50');
+    return this.svc.list({
+      sport: sport as Sport | undefined,
+      organizerId,
+      when: when as 'upcoming' | 'past' | 'all' | undefined,
+      from,
+      to,
+      page: p,
+      pageSize: size,
+      userId: u?.id,
+    });
   }
 
+  /** Lista pública de participantes (nombre y marca de pago; sin datos de contacto). */
+  @Get('events/:id/participants')
+  publicParticipants(@Param('id', ParseUUIDPipe) id: string) {
+    return this.participants.publicList(id);
+  }
+
+  @UseGuards(JwtAuthGuard) @Post('events/series')
+  series(@CurrentUser() u: AuthUser, @Body() dto: SeriesDto) {
+    return this.svc.createSeries(u.id, dto);
+  }
+
+  @UseGuards(JwtAuthGuard) @Post('events/:id/guests')
+  addGuests(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: GuestsDto) {
+    return this.participants.addGuests(id, u.id, dto.names, dto.paid);
+  }
+
+  @UseGuards(JwtAuthGuard) @Post('events/:id/copy-participants')
+  copyParticipants(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: CopyParticipantsDto) {
+    return this.participants.copyFrom(id, u.id, dto.fromEventId);
+  }
+
+  @UseGuards(JwtAuthGuard) @Patch('reservations/:id/participant')
+  updateParticipant(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ParticipantDto) {
+    return this.participants.update(id, u.id, dto);
+  }
+
+  @UseGuards(JwtAuthGuard) @Delete('reservations/:id')
+  removeParticipant(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.participants.remove(id, u.id);
+  }
+
+  /** Comprobantes por revisar de todas las pichangas de mis organizadores. */
+  @UseGuards(JwtAuthGuard) @Get('reservations/pending')
+  pendingReview(@CurrentUser() u: AuthUser) {
+    return this.svc.pendingReview(u.id);
+  }
+  @UseGuards(JwtAuthGuard) @Get('reservations/pending/count')
+  pendingReviewCount(@CurrentUser() u: AuthUser) {
+    return this.svc.pendingReviewCount(u.id);
+  }
   // Debe ir antes de 'events/:id' para que "mine" no se interprete como un id.
   @UseGuards(JwtAuthGuard) @Get('events/mine')
   mine(@CurrentUser() u: AuthUser) {
     return this.svc.listMine(u.id);
+  }
+  /** "Mis partidos": pichangas en las que el usuario está o estuvo inscrito. */
+  @UseGuards(JwtAuthGuard) @Get('events/joined')
+  joined(@CurrentUser() u: AuthUser, @Query('when') when = 'upcoming', @Query('page') page = '1') {
+    if (when !== 'upcoming' && when !== 'past') throw new BadRequestException('when debe ser upcoming o past');
+    const p = Number(page);
+    if (!Number.isInteger(p) || p < 1) throw new BadRequestException('page debe ser un entero desde 1');
+    return this.svc.listJoined(u.id, when, p);
   }
 
   @UseGuards(OptionalJwtGuard)
@@ -165,7 +260,7 @@ export class EventsController {
 
 @Module({
   imports: [TypeOrmModule.forFeature([PichangaEvent, Reservation, OrganizerMember])],
-  providers: [EventsService],
+  providers: [EventsService, ParticipantsService],
   controllers: [EventsController],
   exports: [EventsService],
 })

@@ -74,7 +74,7 @@ export default function OrganizersPage() {
       {user ? (
         <>
           <details className="card">
-            <summary className="cursor-pointer font-semibold">Solicitar un organizador</summary>
+            <summary className="cursor-pointer font-semibold">Solicitar ser organizador</summary>
             <form onSubmit={onRequest} className="mt-3 space-y-3">
               <p className="text-sm text-stone-600">
                 Los organizadores (ej.: Proplay, Chifafest) los aprueba el administrador. Habla primero con él y luego envía tu
@@ -124,7 +124,7 @@ export default function OrganizersPage() {
           <Link href="/login" className="font-semibold text-brand-700 underline">
             Ingresa
           </Link>{' '}
-          para solicitar un organizador.
+          para solicitar ser organizador.
         </p>
       )}
     </div>

@@ -6,20 +6,23 @@ import { useEffect, useState } from 'react';
 import { LocationLine } from '@/components/EventCard';
 import { OrganizerAvatar } from '@/components/OrganizerAvatar';
 import { SportIcon } from '@/components/SportIcon';
-import { Badge, ErrorMsg, fmtDate } from '@/components/ui';
+import { Badge, ErrorMsg, fmtRange, StatusBadge } from '@/components/ui';
+import { eventHref } from '@/lib/back';
 import { api, ApiError } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import type { PichangaEvent } from '@/lib/types';
 
 type MyEvent = PichangaEvent & { createdByMe: boolean; pendingProofs: number };
 
+/** Un evento abierto cuya hora ya pasó (con horarios diarios nadie lo "finaliza" a mano) cuenta como terminado. */
+const isOver = (e: MyEvent) => e.status === 'ABIERTO' && new Date(e.startsAt).getTime() + e.durationMin * 60_000 < Date.now();
+
 const GROUPS: { key: string; title: string; match: (e: MyEvent) => boolean }[] = [
-  { key: 'activas', title: 'Activas', match: (e) => e.status === 'ABIERTO' || e.status === 'EN_CURSO' },
-  { key: 'finalizadas', title: 'Finalizadas', match: (e) => e.status === 'FINALIZADO' },
+  { key: 'activas', title: 'Activas', match: (e) => (e.status === 'ABIERTO' && !isOver(e)) || e.status === 'EN_CURSO' },
+  { key: 'finalizadas', title: 'Terminadas', match: (e) => e.status === 'FINALIZADO' || isOver(e) },
   { key: 'canceladas', title: 'Canceladas', match: (e) => e.status === 'CANCELADO' },
 ];
 
-const TONE = { ABIERTO: 'green', EN_CURSO: 'orange', FINALIZADO: 'stone', CANCELADO: 'red' } as const;
 
 export default function MyEventsPage() {
   const { user, organizers, loading } = useAuth();
@@ -53,6 +56,7 @@ export default function MyEventsPage() {
 
   const shown = (events ?? []).filter((e) => !onlyMine || e.createdByMe);
   const multiOrg = (organizers?.length ?? 0) > 1;
+  const pendingTotal = (events ?? []).reduce((n, e) => n + e.pendingProofs, 0);
 
   return (
     <div className="space-y-5">
@@ -65,6 +69,16 @@ export default function MyEventsPage() {
         <input type="checkbox" className="h-4 w-4" checked={onlyMine} onChange={(e) => setOnlyMine(e.target.checked)} />
         Solo las que yo creé
       </label>
+      {pendingTotal > 0 && (
+        <div role="status" className="card flex flex-wrap items-center justify-between gap-2 border-brand-300 bg-brand-50">
+          <span className="font-semibold">
+            🧾 Tienes {pendingTotal} comprobante{pendingTotal > 1 ? 's' : ''} por revisar
+          </span>
+          <Link href="/events/review" className="btn-primary">
+            Revisar ahora
+          </Link>
+        </div>
+      )}
 
       <ErrorMsg error={error} />
       {!events && !error && <p className="text-stone-500">Cargando…</p>}
@@ -87,16 +101,16 @@ export default function MyEventsPage() {
                 <div className="flex items-start justify-between gap-2">
                   <h3 className="flex items-center gap-2 font-medium">
                     <OrganizerAvatar id={e.organizer.id} name={e.organizer.name} logoVersion={e.organizer.logoVersion} size={32} />
-                    <Link href={`/events/${e.id}`} className="hover:underline">
+                    <Link href={eventHref(e.id, '/events/mine')} className="hover:underline">
                       {e.title}
                     </Link>
                   </h3>
-                  <Badge tone={TONE[e.status]}>{e.status === 'EN_CURSO' ? 'EN VIVO' : e.status}</Badge>
+                  <StatusBadge e={e} />
                 </div>
                 <LocationLine e={e} />
                 <p className="text-sm text-stone-600">
-                  <SportIcon sport={e.sport} label={e.sportLabel} /> · {fmtDate(e.startsAt)} · {e.taken}/{e.maxCapacity} cupos
-                  {e.waitlist > 0 && ` · ${e.waitlist} en espera`}
+                  <SportIcon sport={e.sport} label={e.sportLabel} showLabel chip /> · {fmtRange(e.startsAt, e.durationMin)} · {e.taken}/{e.maxCapacity} cupos
+                  {e.waitlist > 0 && ` · ${e.waitlist} ${e.hostManaged ? 'suplente(s)' : 'en espera'}`}
                   {multiOrg && ` · ${e.organizer.name}`}
                 </p>
                 <div className="flex flex-wrap items-center gap-2">

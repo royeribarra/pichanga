@@ -5,14 +5,17 @@ import { useParams } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { LocationLine } from '@/components/EventCard';
 import { OrganizerAvatar } from '@/components/OrganizerAvatar';
+import { OrganizerContact } from '@/components/OrganizerContact';
+import { ParticipantList } from '@/components/ParticipantList';
 import { PostEvent } from '@/components/PostEvent';
 import { SportIcon } from '@/components/SportIcon';
-import { Badge, ErrorMsg, fmtDate } from '@/components/ui';
+import { Badge, ErrorMsg, fmtRange, StatusBadge } from '@/components/ui';
 import { api, ApiError, uploadProof } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { streamLink } from '@/lib/links';
 import { useLiveResource } from '@/lib/hooks';
-import { STATUS_LABEL, type PichangaEvent, type Reservation } from '@/lib/types';
+import { backTarget } from '@/lib/back';
+import { STATUS_LABEL, type PichangaEvent } from '@/lib/types';
 
 function useRemaining(expiresAt: string | null | undefined) {
   const [left, setLeft] = useState<number | null>(null);
@@ -99,7 +102,7 @@ function MyReservation({ ev, reload, isHost }: { ev: PichangaEvent; reload: () =
           />
         </div>
       )}
-      {r?.status === 'CONFIRMADO' && <p className="text-sm font-medium">¡Estás adentro! Nos vemos en la cancha 🏀</p>}
+      {r?.status === 'CONFIRMADO' && <p className="text-sm font-medium">¡Estás adentro! Nos vemos en la cancha.</p>}
       {r?.status === 'COMPROBANTE_ENVIADO' && <p className="text-sm">El host está revisando tu comprobante.</p>}
       {r?.status === 'LISTA_ESPERA' && <p className="text-sm">Si se libera un cupo te avisaremos aquí y tendrás tiempo para pagar.</p>}
       {r?.status === 'RECHAZADO' && <p className="text-sm">El host rechazó tu comprobante. Contáctalo para resolverlo.</p>}
@@ -114,29 +117,20 @@ function MyReservation({ ev, reload, isHost }: { ev: PichangaEvent; reload: () =
   );
 }
 
-function Players({ eventId }: { eventId: string }) {
-  const { data } = useLiveResource<Reservation[]>(`/events/${eventId}/reservations`, eventId);
-  const confirmed = data?.filter((r) => r.status === 'CONFIRMADO') ?? [];
-  if (!confirmed.length) return null;
+/** "← Mis partidos", "← Pichangas"…: vuelve a la lista de origen con su pestaña, página y filtros. */
+function BackLink() {
+  const [back, setBack] = useState<{ href: string; label: string }>({ href: '/', label: 'Pichangas' });
+  useEffect(() => setBack(backTarget(window.location.search)), []);
   return (
-    <section className="card" aria-labelledby="confirmados">
-      <h2 id="confirmados" className="mb-2 font-semibold">
-        Confirmados ({confirmed.length})
-      </h2>
-      <ul className="grid gap-1 text-sm sm:grid-cols-2">
-        {confirmed.map((r) => (
-          <li key={r.id}>
-            {r.user?.alias} <span className="text-stone-500">· {r.user?.position}</span>
-          </li>
-        ))}
-      </ul>
-    </section>
+    <Link href={back.href} className="inline-flex items-center gap-1 text-sm font-semibold text-brand-700 hover:underline">
+      <span aria-hidden="true">←</span> {back.label}
+    </Link>
   );
 }
 
 export default function EventPage() {
   const { id } = useParams<{ id: string }>();
-  const { loading: authLoading } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   // Espera a conocer al usuario para que la respuesta incluya "mi reserva".
   const { data: ev, error, reload } = useLiveResource<PichangaEvent>(authLoading ? null : `/events/${id}`, id);
 
@@ -146,10 +140,11 @@ export default function EventPage() {
 
   return (
     <div className="space-y-4">
+      <BackLink />
       <div className="card space-y-2">
         <div className="flex items-start justify-between gap-2">
           <h1 className="text-3xl font-bold">{ev.title}</h1>
-          <Badge tone={ev.status === 'ABIERTO' ? 'green' : ev.status === 'EN_CURSO' ? 'orange' : ev.status === 'CANCELADO' ? 'red' : 'stone'}>{ev.status}</Badge>
+          <StatusBadge e={ev} />
         </div>
         {ev.status === 'CANCELADO' && (
           <div role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800">
@@ -168,16 +163,16 @@ export default function EventPage() {
           </span>
         </p>
         <p className="text-sm text-stone-600">
-          <SportIcon sport={ev.sport} label={ev.sportLabel} showLabel /> · {fmtDate(ev.startsAt)} · {ev.durationMin} min
+          <SportIcon sport={ev.sport} label={ev.sportLabel} showLabel chip /> · {fmtRange(ev.startsAt, ev.durationMin)}
         </p>
-        {!ev.engineEnabled && (
+        {!ev.engineEnabled && !ev.hostManaged && (
           <p className="rounded-lg bg-stone-100 px-3 py-2 text-xs text-stone-600">
             La dinámica de juego de {ev.sportLabel} (equipos, marcador, rotación) aún no está disponible. Puedes usar cupos, pagos y check-in.
           </p>
         )}
         <p className="text-sm">
           Cuota: <strong>S/ {ev.fee}</strong> · Cupos: {ev.taken}/{ev.maxCapacity} (base {ev.baseCapacity})
-          {ev.waitlist > 0 && ` · ${ev.waitlist} en lista de espera`}
+          {ev.waitlist > 0 && ` · ${ev.waitlist} ${ev.hostManaged ? 'suplente(s)' : 'en lista de espera'}`}
         </p>
         <LocationLine e={ev} />
         <div className="flex flex-wrap gap-2 pt-1">
@@ -201,7 +196,15 @@ export default function EventPage() {
       </div>
 
       {(!isHost || ev.myReservation) && <MyReservation ev={ev} reload={reload} isHost={isHost} />}
-      <Players eventId={ev.id} />
+      {/* Orden: participantes, contacto del organizador y, en listas armadas por él, cómo anotarse. */}
+      <ParticipantList eventId={ev.id} finished={ev.status !== 'ABIERTO'} />
+      <OrganizerContact organizerName={ev.organizer.name} phone={ev.organizer.contactPhone} hasContact={ev.organizer.hasContact} loggedIn={!!user} />
+      {ev.hostManaged && ev.status === 'ABIERTO' && !isHost && (
+        <p className="card text-sm">
+          Puedes apuntarte arriba y pagar por la plataforma: el organizador confirma tu pago y apareces en la lista con 🪙. También puedes
+          escribirle para que te anote él.
+        </p>
+      )}
       {ev.status === 'FINALIZADO' && <PostEvent eventId={ev.id} />}
     </div>
   );

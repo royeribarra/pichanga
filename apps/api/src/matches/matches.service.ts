@@ -8,9 +8,11 @@ import {
   MATCH_DURATION_SEC,
   MATCH_TARGET_POINTS,
   MatchStatus,
+  Position,
   ReservationStatus,
+  Sport,
 } from '../domain/enums';
-import { SPORTS } from '../domain/sports';
+import { SPORTS, positionIn } from '../domain/sports';
 import { nextRotation, pickLineup } from '../domain/rotation';
 import { balanceTeams } from '../domain/team-balancer';
 import { EventsService } from '../events/events.service';
@@ -44,7 +46,20 @@ export class MatchesService {
     });
     let result;
     try {
-      result = balanceTeams(present.map((r) => ({ id: r.userId, position: r.user.position, level: r.user.level })));
+      result = balanceTeams(
+        present.flatMap((r) =>
+          r.user && r.userId
+            ? [
+                {
+                  id: r.userId,
+                  // La posición es opcional: sin definir se trata como alero (no cuenta como interior).
+                  position: (positionIn(r.user, Sport.BASQUETBOL) as Position | null) ?? Position.SF,
+                  level: r.user.level,
+                },
+              ]
+            : [],
+        ),
+      );
     } catch (e) {
       throw new BadRequestException((e as Error).message);
     }
@@ -144,7 +159,7 @@ export class MatchesService {
       players: m.players.map((p) => ({
         userId: p.userId,
         alias: p.user.alias,
-        position: p.user.position,
+        position: positionIn(p.user, Sport.BASQUETBOL),
         teamId: p.teamId,
       })),
     };
@@ -180,7 +195,7 @@ export class MatchesService {
         consecutiveWins: t.consecutiveWins,
         members: [...t.members]
           .sort((a, b) => a.queueOrder - b.queueOrder)
-          .map((x) => ({ userId: x.userId, alias: x.user.alias, position: x.user.position, level: x.user.level })),
+          .map((x) => ({ userId: x.userId, alias: x.user.alias, position: positionIn(x.user, Sport.BASQUETBOL), level: x.user.level })),
       })),
       current: current ? this.matchView(current) : null,
       restorable: (() => {

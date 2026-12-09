@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import { Logo } from '@/components/Logo';
 import type { ReactNode } from 'react';
 import { FACEBOOK_URL, INSTAGRAM_URL, TIKTOK_URL, WHATSAPP_URL } from '@/lib/links';
 
@@ -38,8 +39,10 @@ export function Footer() {
     <footer className="mt-10 border-t border-stone-200 bg-white">
       <div className="mx-auto grid max-w-3xl gap-6 px-4 py-8 sm:grid-cols-3">
         <div>
-          <p className="font-display text-2xl font-extrabold uppercase tracking-wide text-brand-700"><span aria-hidden="true">🏀</span> Pichanga</p>
-          <p className="mt-2 text-sm text-stone-600">Arma tu pichanga: cupos, pagos, equipos parejos y marcador en vivo.</p>
+          <p className="font-display text-2xl font-extrabold uppercase tracking-wide text-brand-700">
+            <Logo size={32} />
+          </p>
+          <p className="mt-2 text-sm text-stone-600">Pichangas de básquet, fútbol y más: cupos, listas, equipos parejos y marcador en vivo.</p>
         </div>
 
         <nav aria-label="Enlaces del sitio">
@@ -58,6 +61,11 @@ export function Footer() {
             <li>
               <Link href="/profile" className="hover:text-brand-700 hover:underline">
                 Mi perfil
+              </Link>
+            </li>
+            <li>
+              <Link href="/privacidad" className="hover:text-brand-700 hover:underline">
+                Política de privacidad
               </Link>
             </li>
           </ul>

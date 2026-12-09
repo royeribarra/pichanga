@@ -12,10 +12,33 @@ import { unlink } from 'fs/promises';
 import { In, DataSource, EntityManager, LessThan, Repository } from 'typeorm';
 import { Match, OrganizerMember, PichangaEvent, Reservation, User } from '../domain/entities';
 import { ACTIVE_RESERVATION_STATUSES, CourtStatus, EventStatus, MatchStatus, ReservationStatus, Sport } from '../domain/enums';
-import { SPORTS } from '../domain/sports';
+import { SPORTS, profilesView } from '../domain/sports';
+import { PushService } from '../push/push.service';
 import { RealtimeService } from '../realtime/realtime';
 import { sniffFile } from '../common/image';
-import { CreateEventDto } from './events.dto';
+import { CreateEventDto, SeriesDto } from './events.dto';
+
+const LIVE_STATUSES = [...ACTIVE_RESERVATION_STATUSES, ReservationStatus.LISTA_ESPERA];
+
+/** Lima no tiene horario de verano: siempre UTC-5. */
+const LIMA_OFFSET_H = 5;
+/**
+ * Pichanga "próxima": abierta o cancelada cuyo horario aún no termina (inicio + duración), o en curso hasta 12 h
+ * después de empezar (por si el partido se alarga). Las finalizadas siempre son pasadas. El resto es "pasada".
+ * Usa los parámetros :ongoing, :open y :cancelled.
+ */
+const UPCOMING_SQL = `(
+  (e.status = :ongoing AND e.startsAt > now() - interval '12 hours')
+  OR (e.status IN (:open, :cancelled) AND e.startsAt + (e.durationMin * interval '1 minute') > now())
+)`;
+/** Lo mínimo de la inscripción propia que necesita una tarjeta de pichanga. */
+const mineView = (r: Reservation) => ({ id: r.id, status: r.status, paid: r.paid, feeWaived: r.feeWaived, addedByHost: r.addedByHost });
+/** Medianoche de Lima del día `ymd` (YYYY-MM-DD), más `plusDays` días. */
+function limaDayStart(ymd: string, plusDays = 0) {
+  const d = new Date(`${ymd}T00:00:00-05:00`);
+  d.setUTCDate(d.getUTCDate() + plusDays);
+  return d;
+}
 
 @Injectable()
 export class EventsService {
@@ -27,29 +50,166 @@ export class EventsService {
     @InjectRepository(OrganizerMember) private members: Repository<OrganizerMember>,
     private ds: DataSource,
     private rt: RealtimeService,
+    private push: PushService,
   ) {}
+
+  // ---------- Notificaciones push ----------
+
+  private limaTime(d: Date) {
+    return d.toLocaleTimeString('es-PE', { timeZone: 'America/Lima', hour: '2-digit', minute: '2-digit', hour12: false });
+  }
+
+  /** Avisa a los hosts del organizador del evento. Por omisión, el aviso abre el panel de esa pichanga. */
+  private async notifyHosts(ev: Pick<PichangaEvent, 'id' | 'organizerId'>, title: string, body: string, url = `/events/${ev.id}/host`) {
+    const hosts = await this.members.find({ where: { organizerId: ev.organizerId } });
+    this.push.notify(hosts.map((h) => h.userId), { title, body, url });
+  }
 
   // ---------- Eventos ----------
 
+  /** Capacidad, modo de lista y datos de pago: reglas comunes a crear un evento o una serie. */
+  private normalizeSetup(input: {
+    sport: Sport;
+    baseCapacity?: number;
+    maxCapacity?: number;
+    hostManaged?: boolean;
+    paymentInfo?: string;
+  }) {
+    const baseCapacity = input.baseCapacity ?? 15;
+    const maxCapacity = input.maxCapacity ?? Math.max(20, baseCapacity);
+    if (maxCapacity < baseCapacity) throw new BadRequestException('El cupo máximo debe ser mayor o igual al base');
+    const engine = SPORTS[input.sport].engineEnabled;
+    if (engine && (baseCapacity < 10 || maxCapacity > 20)) {
+      throw new BadRequestException('En básquetbol el cupo debe estar entre 10 y 20 jugadores');
+    }
+    const hostManaged = input.hostManaged ?? false;
+    if (hostManaged && engine) {
+      throw new BadRequestException('La lista armada por el organizador solo está disponible en deportes sin dinámica de juego (fútbol, otro)');
+    }
+    // También en las listas del organizador: los jugadores con cuenta pueden apuntarse y pagar por la plataforma.
+    if (!input.paymentInfo) throw new BadRequestException('Indica los medios de pago (Yape, Plin, transferencia…)');
+    return {
+      baseCapacity,
+      maxCapacity,
+      hostManaged,
+      paymentInfo: input.paymentInfo ?? 'Pago coordinado directamente con el organizador.',
+    };
+  }
+
   async create(hostId: string, dto: CreateEventDto) {
-    const baseCapacity = dto.baseCapacity ?? 15;
-    const maxCapacity = dto.maxCapacity ?? 20;
-    if (maxCapacity < baseCapacity) throw new BadRequestException('maxCapacity debe ser >= baseCapacity');
     if (dto.startsAt.getTime() < Date.now()) throw new BadRequestException('La fecha debe ser futura');
+    const setup = this.normalizeSetup(dto);
     const organizerId = await this.resolveOrganizer(hostId, dto.organizerId);
     const ev = await this.events.save(
-      this.events.create({ ...dto, organizerId, hostId, baseCapacity, maxCapacity, paymentWindowMin: dto.paymentWindowMin ?? 15 }),
+      this.events.create({ ...dto, ...setup, organizerId, hostId, paymentWindowMin: dto.paymentWindowMin ?? 15 }),
     );
     return this.findOne(ev.id, hostId);
   }
 
-  async list(filter: { sport?: Sport; organizerId?: string } = {}) {
-    const events = await this.events.find({
-      where: { ...(filter.sport && { sport: filter.sport }), ...(filter.organizerId && { organizerId: filter.organizerId }) },
-      order: { startsAt: 'ASC' },
-      take: 100,
-    });
-    return Promise.all(events.map((e) => this.view(e)));
+  /**
+   * Crea varios eventos a la vez a partir de una plantilla: horas de inicio (hora de Lima) x días de la semana
+   * x los próximos N días. No duplica eventos ya creados (mismo organizador, título y hora) ni crea horarios pasados.
+   */
+  async createSeries(hostId: string, dto: SeriesDto) {
+    const setup = this.normalizeSetup(dto);
+    const organizerId = await this.resolveOrganizer(hostId, dto.organizerId);
+    const today = new Date(Date.now() - LIMA_OFFSET_H * 3_600_000).toISOString().slice(0, 10);
+    const start = dto.startDate ?? today;
+    if (Number.isNaN(Date.parse(`${start}T00:00:00Z`))) throw new BadRequestException('Fecha de inicio inválida');
+    const slots = [...new Set(dto.slots)].sort();
+    const days = new Set(dto.days);
+
+    const candidates: Date[] = [];
+    for (let i = 0; i < dto.daysAhead; i++) {
+      const date = new Date(Date.parse(`${start}T00:00:00Z`) + i * 86_400_000).toISOString().slice(0, 10);
+      if (!days.has(new Date(`${date}T12:00:00Z`).getUTCDay())) continue;
+      for (const slot of slots) candidates.push(new Date(`${date}T${slot}:00-05:00`));
+    }
+    if (candidates.length > 100) throw new BadRequestException('Son demasiados horarios (máx. 100). Reduce los días o los horarios');
+
+    const now = Date.now();
+    const future = candidates.filter((d) => d.getTime() > now);
+    const existing = future.length
+      ? await this.events.find({ where: { organizerId, title: dto.title, startsAt: In(future) }, select: { startsAt: true } })
+      : [];
+    const taken = new Set(existing.map((e) => e.startsAt.getTime()));
+    const toCreate = future.filter((d) => !taken.has(d.getTime()));
+
+    const created = await this.events.save(
+      toCreate.map((startsAt) =>
+        this.events.create({
+          organizerId,
+          hostId,
+          sport: dto.sport,
+          title: dto.title,
+          startsAt,
+          durationMin: dto.durationMin,
+          locationName: dto.locationName,
+          locationUrl: dto.locationUrl,
+          fee: dto.fee,
+          ...setup,
+          paymentWindowMin: 15,
+        }),
+      ),
+    );
+    return {
+      created: created.map((e) => ({ id: e.id, startsAt: e.startsAt })),
+      createdCount: created.length,
+      alreadyExisted: future.length - toCreate.length,
+      skippedPast: candidates.length - future.length,
+    };
+  }
+
+  /**
+   * Listado público. `upcoming` (por omisión): lo que aún no terminó o está en juego. `past`: lo ya jugado,
+   * cancelado o que se pasó de hora sin finalizar, lo más reciente primero. Evita que los horarios diarios
+   * repetidos llenen la portada con partidos viejos.
+   */
+  /**
+   * Listado público. `from`/`to` son días de Lima (YYYY-MM-DD, ambos incluidos) sobre la hora de inicio.
+   * Sin `page` devuelve un arreglo (máx. 100); con `page` devuelve `{ items, total, page, pageSize }`.
+   */
+  async list(
+    filter: {
+      sport?: Sport;
+      organizerId?: string;
+      when?: 'upcoming' | 'past' | 'all';
+      from?: string;
+      to?: string;
+      page?: number;
+      pageSize?: number;
+      /** Con sesión: cada pichanga trae `myReservation` (resumen de mi inscripción) o null. */
+      userId?: string;
+    } = {},
+  ) {
+    const when = filter.when ?? 'upcoming';
+    const upcoming = UPCOMING_SQL;
+    const qb = this.events
+      .createQueryBuilder('e')
+      .leftJoinAndSelect('e.organizer', 'organizer')
+      .leftJoinAndSelect('e.host', 'host')
+      .setParameters({ ongoing: EventStatus.EN_CURSO, open: EventStatus.ABIERTO, cancelled: EventStatus.CANCELADO });
+    if (filter.sport) qb.andWhere('e.sport = :sport', { sport: filter.sport });
+    if (filter.organizerId) qb.andWhere('e.organizerId = :org', { org: filter.organizerId });
+    if (when === 'upcoming') qb.andWhere(upcoming).orderBy('e.startsAt', 'ASC');
+    else if (when === 'past') qb.andWhere(`NOT ${upcoming}`).orderBy('e.startsAt', 'DESC');
+    else qb.orderBy('e.startsAt', 'ASC');
+    // Desempate estable para que la paginación no repita ni salte eventos con la misma hora.
+    qb.addOrderBy('e.id', 'ASC');
+    if (filter.from) qb.andWhere('e.startsAt >= :from', { from: limaDayStart(filter.from) });
+    if (filter.to) qb.andWhere('e.startsAt < :to', { to: limaDayStart(filter.to, 1) });
+    const withMine = async (events: PichangaEvent[]) => {
+      if (!filter.userId) return Promise.all(events.map((e) => this.view(e)));
+      const mine = await this.myReservationsBy(filter.userId, events.map((e) => e.id));
+      return Promise.all(events.map(async (e) => ({ ...(await this.view(e)), myReservation: mine.get(e.id) ?? null })));
+    };
+    if (filter.page === undefined) return withMine(await qb.take(100).getMany());
+    const pageSize = filter.pageSize ?? 10;
+    const [events, total] = await qb
+      .skip((filter.page - 1) * pageSize)
+      .take(pageSize)
+      .getManyAndCount();
+    return { items: await withMine(events), total, page: filter.page, pageSize };
   }
 
   /** El evento se publica bajo el organizador del usuario; solo se pide elegir si pertenece a varios. */
@@ -81,11 +241,93 @@ export class EventsService {
     const users = await this.ds
       .getRepository(User)
       .createQueryBuilder('u')
+      .leftJoinAndSelect('u.sportProfiles', 'sp')
       .where("lower(u.alias) LIKE :q ESCAPE '\\'", { q: `%${term}%` })
+      .andWhere('u.active = true')
       .orderBy('u.alias', 'ASC')
       .take(10)
       .getMany();
-    return users.map((u) => ({ id: u.id, alias: u.alias, position: u.position, level: u.level }));
+    return users.map((u) => ({ id: u.id, alias: u.alias, sports: profilesView(u), level: u.level }));
+  }
+
+  /** Organizadores en los que el usuario es dueño o host. */
+  private async myOrganizerIds(userId: string) {
+    return (await this.members.find({ where: { userId } })).map((m) => m.organizerId);
+  }
+
+  private pendingQuery(orgIds: string[]) {
+    return this.reservations
+      .createQueryBuilder('r')
+      .innerJoinAndSelect('r.event', 'e')
+      .leftJoinAndSelect('e.organizer', 'o')
+      .leftJoinAndSelect('r.user', 'u')
+      .leftJoinAndSelect('u.sportProfiles', 'sp')
+      .where('e.organizerId IN (:...orgIds)', { orgIds })
+      .andWhere('r.status = :st', { st: ReservationStatus.COMPROBANTE_ENVIADO });
+  }
+
+  /**
+   * Comprobantes por revisar de todas las pichangas de mis organizadores. Primero las que aún no terminan (de la más
+   * próxima a la más lejana) y al final las que ya pasaron; dentro de cada una, por orden de llegada.
+   */
+  async pendingReview(userId: string) {
+    const orgIds = await this.myOrganizerIds(userId);
+    if (orgIds.length === 0) return [];
+    const rows = await this.pendingQuery(orgIds)
+      .addSelect(`(e.startsAt + e.durationMin * interval '1 minute' < now())`, 'ended')
+      .orderBy('ended', 'ASC')
+      .addOrderBy('e.startsAt', 'ASC')
+      .addOrderBy('r.queuedAt', 'ASC')
+      .take(200)
+      .getMany();
+    return rows.map((r) => ({
+      ...this.reservationView(r, false, true),
+      event: {
+        id: r.event.id,
+        title: r.event.title,
+        sport: r.event.sport,
+        startsAt: r.event.startsAt,
+        durationMin: r.event.durationMin,
+        status: r.event.status,
+        fee: r.event.fee,
+        organizerName: r.event.organizer.name,
+      },
+    }));
+  }
+
+  async pendingReviewCount(userId: string) {
+    const orgIds = await this.myOrganizerIds(userId);
+    return { count: orgIds.length ? await this.pendingQuery(orgIds).getCount() : 0 };
+  }
+
+  /** Resumen de la inscripción del usuario en cada evento (para tarjetas de listados). */
+  private async myReservationsBy(userId: string | undefined, eventIds: string[]) {
+    if (!userId || eventIds.length === 0) return new Map<string, ReturnType<typeof mineView>>();
+    const rows = await this.reservations.find({ where: { userId, eventId: In(eventIds) } });
+    return new Map(rows.map((r) => [r.eventId, mineView(r)]));
+  }
+
+  /**
+   * "Mis partidos": pichangas donde el usuario tiene (o tuvo) una inscripción, se haya anotado él o lo haya agregado
+   * el organizador. Próximas en orden de fecha; pasadas de la más reciente a la más antigua. Paginado.
+   */
+  async listJoined(userId: string, when: 'upcoming' | 'past', page: number, pageSize = 10) {
+    const qb = this.events
+      .createQueryBuilder('e')
+      .innerJoin(Reservation, 'r', 'r.eventId = e.id AND r.userId = :uid', { uid: userId })
+      .leftJoinAndSelect('e.organizer', 'organizer')
+      .leftJoinAndSelect('e.host', 'host')
+      .setParameters({ ongoing: EventStatus.EN_CURSO, open: EventStatus.ABIERTO, cancelled: EventStatus.CANCELADO })
+      .andWhere(when === 'upcoming' ? UPCOMING_SQL : `NOT ${UPCOMING_SQL}`)
+      .orderBy('e.startsAt', when === 'upcoming' ? 'ASC' : 'DESC')
+      .addOrderBy('e.id', 'ASC');
+    const [events, total] = await qb
+      .skip((page - 1) * pageSize)
+      .take(pageSize)
+      .getManyAndCount();
+    const mine = await this.myReservationsBy(userId, events.map((e) => e.id));
+    const items = await Promise.all(events.map(async (e) => ({ ...(await this.view(e)), myReservation: mine.get(e.id) ?? null })));
+    return { items, total, page, pageSize };
   }
 
   /**
@@ -129,7 +371,14 @@ export class EventsService {
     const view = await this.view(ev);
     const mine = userId ? await this.reservations.findOne({ where: { eventId: id, userId } }) : null;
     const canManage = userId ? await this.isMember(ev.organizerId, userId) : false;
-    return { ...view, canManage, myReservation: mine ? this.reservationView(mine, true) : null };
+    // El contacto del organizador es solo para usuarios con sesión.
+    const contact = userId ? { contactPhone: ev.organizer.contactPhone } : {};
+    return {
+      ...view,
+      organizer: { ...view.organizer, ...contact },
+      canManage,
+      myReservation: mine ? this.reservationView(mine, true) : null,
+    };
   }
 
   async getEvent(id: string) {
@@ -161,7 +410,13 @@ export class EventsService {
       sport: ev.sport,
       sportLabel: SPORTS[ev.sport].label,
       engineEnabled: SPORTS[ev.sport].engineEnabled,
-      organizer: { id: ev.organizer.id, name: ev.organizer.name, logoVersion: ev.organizer.logoUpdatedAt?.getTime() ?? null },
+      organizer: {
+        id: ev.organizer.id,
+        name: ev.organizer.name,
+        logoVersion: ev.organizer.logoUpdatedAt?.getTime() ?? null,
+        // Solo avisa de que hay contacto (sin revelar el número) para invitar a iniciar sesión.
+        hasContact: !!ev.organizer.contactPhone,
+      },
       createdBy: { id: ev.host.id, alias: ev.host.alias },
       startsAt: ev.startsAt,
       durationMin: ev.durationMin,
@@ -174,6 +429,7 @@ export class EventsService {
       paymentWindowMin: ev.paymentWindowMin,
       tieBreak: ev.tieBreak,
       status: ev.status,
+      hostManaged: ev.hostManaged,
       streamUrl: ev.streamUrl,
       cancellationReason: ev.cancellationReason,
       statusBeforeCancel: ev.statusBeforeCancel,
@@ -233,6 +489,9 @@ export class EventsService {
     });
     this.rt.emit(eventId, 'event');
     this.rt.emit(eventId, 'match');
+    const live = await this.reservations.find({ where: { eventId, status: In(LIVE_STATUSES) } });
+    const why = reason?.trim() ? ` Motivo: ${reason.trim()}` : '';
+    this.push.notify(live.map((x) => x.userId), { title: 'Pichanga cancelada', body: `«${ev.title}» fue cancelada.${why}`.slice(0, 200), url: `/events/${eventId}` });
   }
 
   /** Reabre una pichanga cancelada en el estado en que estaba y recupera sus partidos anulados por la cancelación. */
@@ -285,21 +544,27 @@ export class EventsService {
       createdAt: r.createdAt,
       addedByHost: r.addedByHost,
       feeWaived: r.feeWaived,
+      paid: r.paid,
+      /** Nombre a mostrar: alias de la cuenta o nombre libre del participante anotado por el organizador. */
+      displayName: r.user ? r.user.alias : (r.guestName ?? 'Participante'),
+      isGuest: !r.userId,
       user: r.user
         ? {
             id: r.user.id,
             alias: r.user.alias,
-            position: r.user.position,
+            sports: profilesView(r.user),
             level: r.user.level,
-            // El nombre real solo lo ve el organizador.
+            // El nombre real y el celular solo los ve el organizador, y el celular solo de quien tiene una reserva viva
+            // (no de quien canceló, venció o fue rechazado).
             ...(forHost && { fullName: r.user.name }),
+            ...(forHost && r.user.phone && LIVE_STATUSES.includes(r.status) && { phone: r.user.phone }),
           }
         : undefined,
     };
   }
 
   /** Serializa operaciones de cupo por evento con un lock de fila. */
-  private async withEventLock<T>(eventId: string, fn: (m: EntityManager, ev: PichangaEvent) => Promise<T>) {
+  async withEventLock<T>(eventId: string, fn: (m: EntityManager, ev: PichangaEvent) => Promise<T>) {
     return this.ds.transaction(async (m) => {
       const ev = await m
         .getRepository(PichangaEvent)
@@ -312,7 +577,7 @@ export class EventsService {
     });
   }
 
-  private async activeCount(m: EntityManager, eventId: string) {
+  async activeCount(m: EntityManager, eventId: string) {
     return m.getRepository(Reservation).count({ where: { eventId, status: In(ACTIVE_RESERVATION_STATUSES) } });
   }
 
@@ -368,6 +633,8 @@ export class EventsService {
     await this.reservations.save(r);
     if (old) await unlink(old).catch(() => undefined);
     this.rt.emit(r.eventId, 'reservations');
+    const evt = await this.getEvent(r.eventId);
+    await this.notifyHosts(evt, 'Comprobante por revisar', `Un jugador subió su comprobante en «${evt.title}».`, '/events/review');
     return this.reservationView(r, true);
   }
 
@@ -396,7 +663,7 @@ export class EventsService {
       if (ev.status !== EventStatus.ABIERTO) {
         throw new BadRequestException('Solo se puede agregar jugadores antes de armar los equipos');
       }
-      if (!(await m.exists(User, { where: { id: userId } }))) throw new NotFoundException('Jugador no encontrado');
+      if (!(await m.exists(User, { where: { id: userId, active: true } }))) throw new NotFoundException('Jugador no encontrado');
       const repo = m.getRepository(Reservation);
       const existing = await repo.findOne({ where: { eventId, userId } });
       if (existing?.status === ReservationStatus.CONFIRMADO) throw new ConflictException('Ya está confirmado en este evento');
@@ -414,6 +681,8 @@ export class EventsService {
       return repo.save(r);
     });
     this.rt.emit(eventId, 'reservations');
+    const evt = await this.getEvent(eventId);
+    this.push.notify([userId], { title: 'Te anotaron en una pichanga', body: `El organizador te agregó a «${evt.title}».`, url: `/events/${eventId}` });
     return this.reservationView(await this.reservations.findOneOrFail({ where: { id: saved.id } }), false, true);
   }
 
@@ -426,9 +695,20 @@ export class EventsService {
       throw new BadRequestException('Solo se pueden validar reservas con comprobante enviado');
     }
     r.status = action === 'CONFIRMAR' ? ReservationStatus.CONFIRMADO : ReservationStatus.RECHAZADO;
+    // En la lista del organizador, el pago validado se ve como 🪙.
+    if (action === 'CONFIRMAR' && (await this.getEvent(r.eventId)).hostManaged) r.paid = true;
     await this.reservations.save(r);
     if (action === 'RECHAZAR') await this.promoteWaitlist(r.eventId);
     this.rt.emit(r.eventId, 'reservations');
+    const evt = await this.getEvent(r.eventId);
+    this.push.notify([r.userId], {
+      title: action === 'CONFIRMAR' ? 'Cupo confirmado' : 'Comprobante rechazado',
+      body:
+        action === 'CONFIRMAR'
+          ? `Tu pago fue validado en «${evt.title}». ¡Nos vemos en la cancha!`
+          : `El organizador rechazó tu comprobante de «${evt.title}». Contáctalo para aclararlo.`,
+      url: `/events/${r.eventId}`,
+    });
     return this.reservationView(r);
   }
 
@@ -460,23 +740,39 @@ export class EventsService {
 
   /** Promueve a la lista de espera (en orden de llegada) mientras haya cupo. */
   async promoteWaitlist(eventId: string) {
-    await this.withEventLock(eventId, async (m, ev) => {
-      if (ev.status !== EventStatus.ABIERTO) return;
+    const promoted = await this.withEventLock(eventId, async (m, ev) => {
+      const done: { userId: string | null; title: string; direct: boolean; expiresAt: Date | null }[] = [];
+      if (ev.status !== EventStatus.ABIERTO) return done;
       const repo = m.getRepository(Reservation);
       let free = ev.maxCapacity - (await this.activeCount(m, eventId));
-      if (free <= 0) return;
+      if (free <= 0) return done;
       const queue = await repo.find({
         where: { eventId, status: ReservationStatus.LISTA_ESPERA },
         order: { queuedAt: 'ASC' },
         take: free,
       });
       for (const r of queue) {
-        r.status = ReservationStatus.PENDIENTE_PAGO;
-        r.expiresAt = this.expiry(ev);
+        // Participantes sin cuenta y jugadores que anotó el organizador: no pagan por la plataforma, entran directo.
+        // Quien se apuntó solo (también en listas del organizador) recibe una ventana para pagar.
+        const direct = !r.userId || r.addedByHost;
+        r.status = direct ? ReservationStatus.CONFIRMADO : ReservationStatus.PENDIENTE_PAGO;
+        r.expiresAt = direct ? null : this.expiry(ev);
         await repo.save(r);
+        done.push({ userId: r.userId, title: ev.title, direct, expiresAt: r.expiresAt });
         free--;
       }
+      return done;
     });
+    // Fuera de la transacción: un fallo al avisar nunca revierte la promoción.
+    for (const p of promoted) {
+      this.push.notify([p.userId], {
+        title: p.direct ? 'Ya estás dentro' : '¡Se liberó un cupo!',
+        body: p.direct
+          ? `Quedaste confirmado en «${p.title}».`
+          : `Sube tu comprobante en «${p.title}»${p.expiresAt ? ` antes de las ${this.limaTime(p.expiresAt)}` : ''} o perderás el cupo.`,
+        url: `/events/${eventId}`,
+      });
+    }
   }
 
   /** Libera cupos cuya ventana de pago venció sin comprobante. */
@@ -493,7 +789,14 @@ export class EventsService {
           { id: r.id, status: ReservationStatus.PENDIENTE_PAGO },
           { status: ReservationStatus.CANCELADO_EXPIRADO, expiresAt: null },
         );
-        if (res.affected) touched.add(r.eventId);
+        if (res.affected) {
+          touched.add(r.eventId);
+          this.push.notify([r.userId], {
+            title: 'Tu reserva venció',
+            body: 'No subiste el comprobante a tiempo y el cupo se liberó. Puedes volver a inscribirte si hay lugar.',
+            url: `/events/${r.eventId}`,
+          });
+        }
       }
       for (const eventId of touched) {
         await this.promoteWaitlist(eventId);
