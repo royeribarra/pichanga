@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 set -a; source .env; set +a
-OUT=/home/ec2-user/backups
+OUT="$HOME/backups"
 mkdir -p "$OUT"
 FILE="$OUT/pichanga-$(date +%F-%H%M).sql.gz"
 docker compose exec -T db pg_dump -U "${DB_USER:-pichanga}" "${DB_NAME:-pichanga}" | gzip > "$FILE"

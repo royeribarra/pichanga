@@ -10,3 +10,5 @@ uploads
 *.tfvars
 !*.tfvars.example
 .DS_Store
+
+*.pem

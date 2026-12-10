@@ -53,7 +53,7 @@ cp .env.example .env            # ajusta DB_PASSWORD, JWT_SECRET, ADMIN_EMAIL y 
 docker compose up -d --build    # API + base de datos en http://localhost:3001 (API_HOST_PORT para cambiar el puerto)
 
 cd apps/web
-cp .env.example .env.local      # NEXT_PUBLIC_API_URL apuntando a la API (mismo puerto)
+cp .env.example .env.local      # NEXT_PUBLIC_API_URL apuntando a la API (mismo puerto). Es también la lista de variables de Amplify
 npm install
 npm run dev                     # http://localhost:3000
 ```

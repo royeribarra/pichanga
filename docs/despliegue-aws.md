@@ -81,11 +81,70 @@ Crea: una EC2 (`t3.small`, disco cifrado de 30 GB, IMDSv2), un Security Group (8
 
 Espera unos **3 a 5 minutos**: el script de arranque instala Docker, Docker Compose y Caddy. Puedes comprobarlo con `ssh -i <llave>.pem ec2-user@<IP> 'docker --version && systemctl is-active caddy'`.
 
+### Alternativa al paso 1: EC2 con Ubuntu creada a mano desde la consola
+
+Si prefieres no usar Terraform (o quieres repasar EC2), crea la instancia a mano y despliega clonando el repositorio, que es la misma base que usará el pipeline de GitHub.
+
+1. **Lanzar la instancia** (EC2 > *Launch instance*, en la misma región que Amplify, p. ej. `us-east-1`):
+   - Nombre: `pichanga-api`.
+   - AMI: **Ubuntu Server 24.04 LTS**, arquitectura **64-bit (x86)** (la t3 es x86).
+   - Tipo: **t3.micro** (1 GB de RAM; el script agrega 2 GB de swap).
+   - Key pair: crea uno nuevo (`pichanga`, tipo ED25519, formato `.pem`). Guárdalo en `~/.ssh/pichanga.pem` y ejecuta `chmod 400 ~/.ssh/pichanga.pem`. Si lo pierdes, no hay forma de bajarlo otra vez.
+   - Red, *Security group* nuevo `pichanga-api` con tres reglas de entrada:
+     - **SSH (22)** solo desde **My IP**.
+     - **HTTP (80)** desde cualquier lugar (`0.0.0.0/0`): Let's Encrypt lo usa para emitir el certificado.
+     - **HTTPS (443)** desde cualquier lugar.
+     - **No abras 3001 ni 5432**: la API y Postgres solo escuchan dentro del servidor.
+   - Almacenamiento: **20 GiB gp3** (los 8 GiB por omisión se llenan con imágenes de Docker, base de datos y comprobantes).
+2. **IP elástica**: EC2 > *Elastic IPs* > *Allocate* y luego *Associate* con la instancia. Así la IP no cambia si apagas la instancia (el dominio y `sslip.io` dependen de ella). AWS cobra por hora toda IPv4 pública.
+3. **Probar el acceso**: `ssh -i ~/.ssh/pichanga.pem ubuntu@<IP>`.
+4. **Clonar el repositorio en el servidor** (como `ubuntu`, sin `sudo`). Antes, haz commit y push de lo que quieras desplegar: se despliega lo que está en git.
+   - Repo **público**: `git clone https://github.com/<usuario>/<repo>.git ~/pichanga`
+   - Repo **privado**: crea una *deploy key* de solo lectura. En el servidor:
+
+     ```bash
+     ssh-keygen -t ed25519 -N '' -C pichanga-ec2 -f ~/.ssh/github_deploy
+     cat ~/.ssh/github_deploy.pub
+     ```
+
+     Pega la clave pública en GitHub > repo > *Settings* > *Deploy keys* > *Add deploy key* (sin marcar "Allow write access"). Luego:
+
+     ```bash
+     printf 'Host github.com\n  IdentityFile ~/.ssh/github_deploy\n  IdentitiesOnly yes\n' >> ~/.ssh/config
+     git clone git@github.com:<usuario>/<repo>.git ~/pichanga
+     ```
+
+5. **Preparar el servidor** (una vez). El dominio de la API es `api.armatupichanga.com` si ya creaste el registro A en Route 53 apuntando a la IP, o `<ip-con-guiones>.sslip.io` sin dominio (para la IP `3.90.12.34`: `3-90-12-34.sslip.io`):
+
+   ```bash
+   sudo bash ~/pichanga/infra/setup-ubuntu.sh <dominio-de-la-api>
+   exit   # sal y vuelve a entrar por SSH para que ubuntu pueda usar docker sin sudo
+   ```
+
+   Instala swap de 2 GB, Docker con compose, rsync y Caddy con HTTPS automático. Se puede volver a correr para cambiar el dominio.
+6. **Desplegar** (en el servidor, sin `sudo`):
+
+   ```bash
+   cd ~/pichanga
+   ADMIN_EMAIL=royeribarrao@gmail.com \
+   CORS_ORIGINS=https://main.xxxx.amplifyapp.com \
+   GOOGLE_CLIENT_ID=932357654283-ne38bt3m23br5bh1h0co3npom3gd766h.apps.googleusercontent.com \
+   ./infra/server-deploy.sh
+   ```
+
+   `infra/server-deploy.sh` crea `.env` con secretos aleatorios la primera vez (nunca lo sobrescribe), construye y levanta `api` + `db` usando **solo** `docker-compose.yml` (ignora el override de desarrollo), genera las claves VAPID si faltan e instala el backup diario (03:00). La primera construcción en una t3.micro tarda varios minutos.
+7. **Actualizar** después de cada push: `cd ~/pichanga && git pull && ./infra/server-deploy.sh` (sin variables, salvo que quieras cambiar `CORS_ORIGINS` o `GOOGLE_CLIENT_ID`).
+8. La URL de la API es `https://<dominio-de-la-api>`: úsala en `NEXT_PUBLIC_API_URL` de Amplify.
+
+**Hacia GitHub Actions**: el pipeline automatiza el paso 7. En cada push a `main`, un workflow entra por SSH a la EC2 (IP y una llave SSH guardadas como *Secrets* del repo) y ejecuta `git pull && ./infra/server-deploy.sh`. Mejora posterior: construir la imagen de la API en Actions y publicarla en GHCR o ECR, para no compilar en la t3.micro.
+
+`infra/deploy.sh` (rsync desde tu equipo) sigue disponible como alternativa sin git en el servidor.
+
 ### Paso 2. Front en Amplify
 
 1. Amplify > *Create new app* > conecta el repositorio y la rama.
 2. Amplify detecta el monorepo. Confirma que usa el `amplify.yml` de la raíz.
-3. En *Environment variables* define (ver tabla de la sección 5):
+3. En *Environment variables* define (la lista completa, con comentarios, está en `apps/web/.env.example`; ver también la tabla de la sección 5):
    - `AMPLIFY_MONOREPO_APP_ROOT` = `apps/web`
    - `NEXT_PUBLIC_API_URL` = el `api_url` del paso 1
    - `NEXT_PUBLIC_GOOGLE_CLIENT_ID` (ver "Inicio de sesión con Google")
@@ -100,7 +159,7 @@ Espera unos **3 a 5 minutos**: el script de arranque instala Docker, Docker Comp
 ADMIN_EMAIL=royeribarrao@gmail.com \
 CORS_ORIGINS=https://main.d1abc2def.amplifyapp.com \
 GOOGLE_CLIENT_ID=932357654283-ne38bt3m23br5bh1h0co3npom3gd766h.apps.googleusercontent.com \
-./infra/deploy.sh ec2-user@<IP> ~/.ssh/<llave>.pem
+./infra/deploy.sh ec2-user@<IP> ~/.ssh/<llave>.pem      # con Ubuntu: ubuntu@<IP>
 ```
 - Sin barra final en la URL de Amplify. Varios orígenes se separan con coma. Cuando tengas el dominio, vuelve a correrlo con `CORS_ORIGINS=https://main.xxxx.amplifyapp.com,https://armatupichanga.com,https://www.armatupichanga.com`.
 - Sube `apps/api`, `docker-compose.yml`, `infra/backup.sh` e `infra/datos-personales/` (scripts ARCO) a `~/pichanga`.

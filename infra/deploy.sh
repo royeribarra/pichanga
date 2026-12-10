@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Despliega api + db en la EC2 (2 contenedores) vía rsync + docker compose.
+# Sirve para Ubuntu (usuario ubuntu) y Amazon Linux (ec2-user): todo se instala en ~/pichanga del usuario remoto.
+# El servidor debe tener Docker con el plugin compose y rsync (en Ubuntu: infra/setup-ubuntu.sh).
 # Uso: ADMIN_EMAIL=tu@correo.com CORS_ORIGINS=https://main.xxxx.amplifyapp.com \
-#      [GOOGLE_CLIENT_ID=xxxx.apps.googleusercontent.com] ./infra/deploy.sh ec2-user@<IP> [ruta/a/key.pem]
+#      [GOOGLE_CLIENT_ID=xxxx.apps.googleusercontent.com] ./infra/deploy.sh ubuntu@<IP> [ruta/a/key.pem]
 # CORS_ORIGINS y GOOGLE_CLIENT_ID se pueden volver a pasar en despliegues siguientes para actualizarlos.
 set -euo pipefail
 
@@ -10,7 +12,8 @@ KEY="${2:-}"
 SSH_OPTS=(-o StrictHostKeyChecking=accept-new)
 [[ -n "$KEY" ]] && SSH_OPTS+=(-i "$KEY")
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-REMOTE_DIR="/home/ec2-user/pichanga"
+# Ruta relativa: ssh y rsync la resuelven desde el home del usuario remoto.
+REMOTE_DIR="pichanga"
 
 ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p $REMOTE_DIR"
 # -R conserva la ruta relativa (apps/api), que es la que espera docker-compose.yml (build: ./apps/api).
@@ -22,7 +25,7 @@ ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p $REMOTE_DIR"
 # Primera vez: genera .env con secretos aleatorios (nunca se sobrescribe).
 ssh "${SSH_OPTS[@]}" "$TARGET" CORS="${CORS_ORIGINS:-}" ADMIN="${ADMIN_EMAIL:-}" GOOGLE="${GOOGLE_CLIENT_ID:-}" bash -s <<'REMOTE'
 set -euo pipefail
-cd /home/ec2-user/pichanga
+cd "$HOME/pichanga"
 if [[ ! -f .env ]]; then
   [[ -n "$CORS" ]] || { echo "Primer despliegue: define CORS_ORIGINS (URL de Amplify)"; exit 1; }
   [[ -n "$ADMIN" ]] || { echo "Primer despliegue: define ADMIN_EMAIL (email del administrador)"; exit 1; }
@@ -59,7 +62,7 @@ fi
 docker image prune -f >/dev/null
 chmod +x infra/backup.sh
 # Backup diario 03:00 (idempotente)
-( crontab -l 2>/dev/null | grep -v 'infra/backup.sh' ; echo "0 3 * * * /home/ec2-user/pichanga/infra/backup.sh >> /home/ec2-user/backup.log 2>&1" ) | crontab -
+( crontab -l 2>/dev/null | grep -v 'infra/backup.sh' ; echo "0 3 * * * $HOME/pichanga/infra/backup.sh >> $HOME/backup.log 2>&1" ) | crontab -
 docker compose ps
 REMOTE
 echo "Listo. Verifica: curl https://<tu-dominio-api>/api/health"
